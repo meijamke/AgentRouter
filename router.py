@@ -3,17 +3,11 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from config import MODELS, PROFILES
+from config import PROFILES
 
-# 特征维度：上下文(4 占位) + 能力画像(4) + 速度(1)
-CTX_DIM = 4
-PROFILE_DIM = 4 + 1   # 能力(4) + 速度(1)
+CTX_DIM = 6        # context_encoder 输出维度
+PROFILE_DIM = 5    # 能力(4) + 速度(1)
 HIDDEN = 32
-
-
-def context_features(state) -> torch.Tensor:
-    """上下文 → 4 维占位特征（真实实现用 encoder）。"""
-    return torch.tensor([0.0, 0.0, 0.0, state.lam], dtype=torch.float32)
 
 
 def profile_features(model_id: str) -> torch.Tensor:
@@ -23,7 +17,7 @@ def profile_features(model_id: str) -> torch.Tensor:
 
 
 class Router(nn.Module):
-    """score(模型) = f(上下文, 模型画像)，一个结构体输入。"""
+    """score(模型) = f(上下文特征, 模型画像特征)，一个网络。"""
 
     def __init__(self, ctx_dim=CTX_DIM, profile_dim=PROFILE_DIM, hidden=HIDDEN):
         super().__init__()
@@ -33,14 +27,13 @@ class Router(nn.Module):
             nn.Linear(hidden, 1),
         )
 
-    def score(self, state, model_id: str) -> torch.Tensor:
-        ctx = context_features(state)
+    def score(self, context_vec, model_id: str) -> torch.Tensor:
+        ctx = torch.tensor(context_vec, dtype=torch.float32)
         prof = profile_features(model_id)
         x = torch.cat([ctx, prof])
-        return self.net(x).squeeze(-1)   # scalar score
+        return self.net(x).squeeze(-1)
 
-    def rank(self, state) -> list:
+    def rank(self, context_vec) -> list:
         """输出画像 id 排序（按 score 降序）。"""
-        scores = {mid: self.score(state, mid).item() for mid in PROFILES}
-        ranked = sorted(scores, key=scores.get, reverse=True)
-        return ranked
+        scores = {mid: self.score(context_vec, mid).item() for mid in PROFILES}
+        return sorted(scores, key=scores.get, reverse=True)
