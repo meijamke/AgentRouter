@@ -18,11 +18,11 @@ ENDPOINTS = {
 }
 
 # 模型画像（弱中强三档）
-# ability 待 benchmark 实测（SkillEval）；input_tps/output_tps 待官方确认；param_b 用于内存
+# ability 待 benchmark 实测（SkillEval）；input_tps/output_tps 为实测基准（后续真机由云侧提供）；param_b 用于内存
 MODELS = [
-    ModelProfile("model:qwen3-8b:v1",         ability=[0.0]*4, input_tps=0.0, output_tps=0.0, param_b=8.0),
-    ModelProfile("model:qwen3-32b:v1",        ability=[0.0]*4, input_tps=0.0, output_tps=0.0, param_b=32.0),
-    ModelProfile("model:deepseek-v4-pro:v1",  ability=[0.0]*4, input_tps=0.0, output_tps=0.0, param_b=671.0),
+    ModelProfile("model:qwen3-8b:v1",         ability=[0.0]*4, input_tps=39.7, output_tps=32.3, param_b=8.0),
+    ModelProfile("model:qwen3-32b:v1",        ability=[0.0]*4, input_tps=63.8, output_tps=49.6, param_b=32.0),
+    ModelProfile("model:deepseek-v4-pro:v1",  ability=[0.0]*4, input_tps=13.8, output_tps=72.2, param_b=671.0),
 ]
 
 # id → ModelProfile 索引
