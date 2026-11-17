@@ -6,14 +6,14 @@ import torch.nn as nn
 from config import PROFILES
 
 CTX_DIM = 6        # context_encoder 输出维度
-PROFILE_DIM = 5    # 能力(4) + 速度(1)
+PROFILE_DIM = 6    # 能力(4) + 输入token/s(1) + 输出token/s(1)
 HIDDEN = 32
 
 
 def profile_features(model_id: str) -> torch.Tensor:
-    """模型画像 → 5 维 [能力(4), 速度(1)]。"""
+    """模型画像 → 6 维 [能力(4), 输入 token/s, 输出 token/s]。"""
     p = PROFILES[model_id]
-    return torch.tensor([*p.ability, p.speed], dtype=torch.float32)
+    return torch.tensor([*p.ability, p.input_tps, p.output_tps], dtype=torch.float32)
 
 
 class Router(nn.Module):

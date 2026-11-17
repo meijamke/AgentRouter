@@ -1,25 +1,25 @@
-"""M1 v7 · 真实 LLM API 执行。"""
+"""M1 v7 · 真实 LLM API 执行（支持多 endpoint，每模型指定自己所属 endpoint）。"""
 from __future__ import annotations
 import time
 from openai import OpenAI
 
-from config import API_BASE, API_KEY, API_MODEL
+from config import API_MODEL, ENDPOINTS
 
-_client = None
-
-
-def _get_client():
-    global _client
-    if _client is None:
-        _client = OpenAI(base_url=API_BASE, api_key=API_KEY)
-    return _client
+_clients: dict = {}
 
 
-def execute_model(profile_id: str, question: str, timeout: float = 60.0) -> tuple:
+def _get_client(endpoint: str) -> OpenAI:
+    if endpoint not in _clients:
+        cfg = ENDPOINTS[endpoint]
+        _clients[endpoint] = OpenAI(base_url=cfg["base"], api_key=cfg["key"])
+    return _clients[endpoint]
+
+
+def execute_model(profile_id: str, question: str, timeout: float = 120.0) -> tuple:
     """调用该画像 id 对应的 API 模型，返回 (output, latency_ms)。"""
-    api_model = API_MODEL[profile_id]
+    api_model, endpoint = API_MODEL[profile_id]
     t0 = time.time()
-    r = _get_client().chat.completions.create(
+    r = _get_client(endpoint).chat.completions.create(
         model=api_model,
         messages=[{"role": "user", "content": question}],
         temperature=0,

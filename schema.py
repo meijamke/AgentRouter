@@ -5,10 +5,16 @@ from dataclasses import dataclass, field
 
 @dataclass
 class ModelProfile:
-    """模型画像 = {id, 能力画像, 模型速度}，一个结构体。"""
+    """模型画像 = {id, 能力画像, 输入/输出速度, 参数量}。
+
+    速度以官方公布的输入/输出 token/s 为准；参数量仅用于内存占用预估。
+    注意：速度与参数量无必然线性关系，不作"弱快强慢"假设。
+    """
     profile_id: str          # 云侧分配的全局唯一 id，如 "model:qwen3.8-flash:v1"
-    ability: list            # per-skill 能力向量（SkillEval 认知诊断）
-    speed: float             # 模型速度（参数量作最简代理，越小越快）
+    ability: list            # per-skill 能力向量（SkillEval 认知诊断 / benchmark 实测）
+    input_tps: float         # 官方输入 token/s（prefill 速度）
+    output_tps: float        # 官方输出 token/s（decode 速度）
+    param_b: float           # 参数量(B)，用于内存占用预估
 
 
 @dataclass
