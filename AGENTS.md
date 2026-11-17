@@ -1,0 +1,52 @@
+# AGENTS.md — AgentRouter M1 开发约定
+
+> 本文件是 agent worker 每次动手前必读的工作守则。权威设计见 `docs/四设备模型路由·基于直接RL的架构方案.md` 和 `docs/M1-详细设计.md`；冲突时以设计文档为准。
+
+## 1. 语言与环境
+
+- **Python 3.12**（本机路径 `C:\Users\wei-r\AppData\Local\Programs\Python\Python312\python.exe`）。
+- 依赖：`openai`（API 调用）、`torch`（score 网络）。用 `requirements.txt` 或 `pyproject.toml` 声明。
+- API endpoint 在 `config.py` 里配置；**key 一律从环境变量读**（`SILICONFLOW_API_KEY` / `ORIGINAL_API_KEY`），本地 `.env` 文件已被 `.gitignore` 忽略。**严禁在代码里硬编码任何密钥。**
+
+## 2. 构建与测试
+
+- **测试框架：pytest**。每个模块要有对应单测；跑通命令 `pytest`。
+- 冒烟/探测脚本统一前缀 `probe_`、`smoke_`，不纳入单测。
+- 改动后必须：`python -c "import <改动的模块>"` 通过 + 相关 pytest 通过，再提交。
+
+## 3. 目录与模块（对应 M1 详细设计 §10 的 9 个工单）
+
+| 文件/模块 | 职责 |
+|---|---|
+| `schema.py` | 数据模型（ModelProfile / DeviceState / StepState） |
+| `config.py` | 模型画像 + 设备清单 + API endpoint（key 走环境变量，token/s 实测值在此） |
+| `benchmark.py` | 自建 benchmark（single/multi × 3 难度，每步 GT 脚本可验） |
+| `answer_table.py` | 离线答案表 |
+| `context_encoder.py` | 上下文结构化特征（方案 C） |
+| `router.py` | score 网络（轻量 MLP ≤ 几万参数，前向 ≤ 1ms） |
+| `train.py` | ranking loss 监督排序训练 |
+| `device_env.py` | 真实 API 执行（多 endpoint） |
+| `agent.py` | agent 两层 fallback 纯逻辑 |
+| `interfaces/`（⑥a） | `ModelExecutor` / `DeviceRegistry` / `RemoteChannel` 三个可 mock 接口 |
+| `docs/` | 设计文档（只读参考，勿随意改） |
+
+## 4. 关键约定（务必遵守）
+
+1. **模型速度**用 `input_tps` / `output_tps`（实测值在 `config.py`），**参数量 `param_b` 只用于内存预估，不作速度代理**；禁止"弱快强慢"假设。
+2. **答案表 schema**：`answer_table[task][step][model_id] = (correct, input_tokens, output_tokens, latency_ms)`；`input_tokens/output_tokens` 用 API 的 `usage` 字段；`latency_ms` 仅供延迟对比、不进 V。
+3. **训练价值**：`V = w_q·correct − w_d·(input_tokens/input_tps + output_tokens/output_tps)`。
+4. **上下文编码 = 结构化特征**（难度指示/模式/步数/数字规模/上一步对错，第一步默认 0），不是文本 embedding。
+5. **agent fallback 只依赖三个接口**，不 import 真机/星闪/锁库；验收**只验控制流，不验设备选择语义**。
+6. **超时即失败**：调真实 API 超时（45s）判为失败（correct=False）。
+
+## 5. 提交规范
+
+- 提交信息用中文，格式：`<模块或阶段>: <一句话>`。
+- 一个 PR = 一个工单，不夹带无关改动。
+- **密钥不得进入提交**；发现硬编码密钥要立即移出并轮换。
+
+## 6. 范围边界（M1 不做的事）
+
+- 不做真机/星闪/真实 KV/真实设备状态（这些是 M3）；
+- 不做 tool 模式（已砍，M2/M3 再说）；
+- 不做文本 embedding encoder（M3 才换）。

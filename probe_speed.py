@@ -2,13 +2,9 @@
 from __future__ import annotations
 import time
 from openai import OpenAI
+from config import ENDPOINTS
 
-CLIENTS = {
-    "siliconflow": OpenAI(base_url="https://api.siliconflow.cn/v1",
-                          api_key="REDACTED"),
-    "original": OpenAI(base_url="http://113.46.219.251/v1",
-                       api_key="REDACTED"),
-}
+CLIENTS = {name: OpenAI(base_url=cfg["base"], api_key=cfg["key"]) for name, cfg in ENDPOINTS.items()}
 
 TIERS = [
     ("weak",   "Qwen/Qwen3-8B",  "siliconflow"),

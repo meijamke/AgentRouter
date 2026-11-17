@@ -1,19 +1,37 @@
 """M1 v7 · 配置：模型画像 + 设备 + 多 API endpoint。
 
 弱/中模型用 SiliconFlow（Qwen3-8B / Qwen3-32B），强模型用原 endpoint（DeepSeek-V4-Pro）。
+API key 从环境变量读取（SILICONFLOW_API_KEY / ORIGINAL_API_KEY），不在代码里硬编码。
 """
 from __future__ import annotations
+import os
 from schema import ModelProfile, DeviceState
 
-# 多个 API endpoint
+
+def _load_dotenv(path=".env"):
+    """极简 .env 加载：读 KEY=VALUE 到 os.environ（不覆盖已存在的环境变量）。"""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+
+# 多个 API endpoint（key 从环境变量读，防泄露）
 ENDPOINTS = {
     "siliconflow": {
         "base": "https://api.siliconflow.cn/v1",
-        "key": "REDACTED",
+        "key": os.environ.get("SILICONFLOW_API_KEY", ""),
     },
     "original": {
         "base": "http://113.46.219.251/v1",
-        "key": "REDACTED",
+        "key": os.environ.get("ORIGINAL_API_KEY", ""),
     },
 }
 
