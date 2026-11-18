@@ -6,7 +6,20 @@
 
 - **Python 3.12**（本机路径 `C:\Users\wei-r\AppData\Local\Programs\Python\Python312\python.exe`）。
 - 依赖：`openai`（API 调用）、`torch`（score 网络）。用 `requirements.txt` 或 `pyproject.toml` 声明。
-- API endpoint 在 `config.py` 里配置；**key 一律从环境变量读**（`SILICONFLOW_API_KEY` / `ORIGINAL_API_KEY`），本地 `.env` 文件已被 `.gitignore` 忽略。**严禁在代码里硬编码任何密钥。**
+- API endpoint 与模型 id 常量（重建 `config.py` 时照此填写；**key 一律从环境变量读** `SILICONFLOW_API_KEY` / `ORIGINAL_API_KEY`，本地 `.env` 文件已被 `.gitignore` 忽略。**严禁在代码里硬编码任何密钥。**）：
+
+  | endpoint 名 | baseURL | key 环境变量 |
+  |---|---|---|
+  | `siliconflow` | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
+  | `original` | `http://113.46.219.251/v1` | `ORIGINAL_API_KEY` |
+
+  模型 id 命名：画像 id 用 `model:<名称>:v<版本>` 格式，三档映射如下：
+
+  | 档位 | 画像 id | API 模型名 | endpoint |
+  |---|---|---|---|
+  | weak | `model:qwen3-8b:v1` | `Qwen/Qwen3-8B` | `siliconflow` |
+  | medium | `model:qwen3-32b:v1` | `Qwen/Qwen3-32B` | `siliconflow` |
+  | strong | `model:deepseek-v4-pro:v1` | `DeepSeek-V4-Pro` | `original` |
 
 ## 2. 构建与测试
 
