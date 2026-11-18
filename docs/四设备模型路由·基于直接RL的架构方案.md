@@ -165,7 +165,7 @@ score(模型m) = f( 上下文, 模型画像_m )      # 模型画像 = { id, 能�
 | 部分 | 内容 |
 |---|---|
 | **画像 id** | 唯一标识（路由器输出用 id 列表，agent 按 id 匹配） |
-| **能力画像**（进"质量"维度） | per-skill：文本理解/生成、代码、数学推理、多模态、function calling、指令遵循、长上下文、安全对齐、专业领域 |
+| **能力画像**（进"质量"维度） | per-skill：**M1 = TwinRouterBench 5 类 workload（代码 / 工具调用 / 检索 / 摘要 / skill）；数学 / 知识 / 多模态是后续扩展（基于 TwinRouterBench 框架扩 agent 任务，非单 query）** |
 | **模型速度**（进"速度"维度） | 理论输入 token/s(prefill)、理论输出 token/s(decode)、参数量（最简代理） |
 | 可选静态属性 | 上下文窗口、是否支持工具/多模态 |
 
@@ -268,7 +268,7 @@ id 格式：云侧分配全局唯一标识，如 "model:qwen3.8-flash:v2"（模�
 **泛化与评估的里程碑归属**：
 - 免重训泛化（同能力档换型号 + 速度单调外推）是 **M1 训练方法「绑能力档不绑模型名」的固有性质**，不是单独里程碑；
 - 全新能力档的画像生成 + score 重训/精调归 **M2**（RouteFM 行为观测在线更新）；
-- 评估：M1 用 TwinRouterBench（per-step 排序）+ 自建 benchmark 端到端（多步 + 延迟）；**M2/M3 上 RouterWorld**（76k 多轮轨迹 + 硬件接地延迟 + 部分可观测，是「agent 多步路由」最对口的基准）。
+- 评估：M1 用 TwinRouterBench（per-step 排序 + **动态 track 100 个 SWE-bench case 端到端**）；**M2/M3 上 RouterWorld**（76k 多轮轨迹 + 硬件接地延迟 + 部分可观测，是「agent 多步路由」最对口的基准）。
 
 **score 网络的性质（部署与训练边界）**：
 - score 网络**全网一个、不感知设备**——`score(模型)=f(上下文,画像)` 输入不含设备，同一个模型部署在手机/平板/PC 上 score 完全一样，设备差异全部交给 agent 层；
