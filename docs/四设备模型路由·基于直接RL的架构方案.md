@@ -59,6 +59,8 @@ AgentRouter = **Agent 外 + learning to rank 路由器**：多步 agent 每步�
 
 ### 1.1 部署形态与更新闭环
 
+![AgentRouter 部署形态与更新闭环](../diagrams/architecture-v25-deploy.png)
+
 **端侧（每个设备，运行时态）**：score 网络前向推理 + agent fallback（锁/设备状态/工具执行）+ 本地模型画像缓存 + KV 迁移。
 
 **云侧（离线训练 + 集中分析 + 更新）**：离线训练 score 权重（M1 监督排序 / M2 WPM·Self-Credit·RL）+ 画像生成（SkillEval）+ **集中分析端侧上报的历史执行数据（成功/失败 × 设备状态 → 校准可用性阈值、修正设备折扣、更新模型画像）——此项属 M2 在线更新管道，M1 不涉及** + 版本化管理（不退化才下发）。
