@@ -1,6 +1,6 @@
 # AgentRouter · 论文横向对比（20+ agent 多步路由论文）
 
-> **对比基准**：AgentRouter v25 = 纯模型排序（learning to rank）+ agent 两层 fallback（id→设备列表）+ 每步 GT 监督排序 + 星闪设备间 + 云侧控制面。
+> **对比基准**：AgentRouter v26 = 纯模型排序（learning to rank）+ 实例选择层（id→设备列表，排设备实例）+ agent 执行 + 每步 GT 监督排序 + 星闪设备间 + 云侧控制面。
 
 ---
 
