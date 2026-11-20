@@ -10,7 +10,7 @@ from config import ENDPOINTS, MODEL_PROFILES, MODEL_TIERS, Secrets, load_secrets
 from schema import ModelProfile
 
 
-def _write_secrets(tmp_path, silicon: str = "sk-test-1", original: str = "ok-test-2"):
+def _write_secrets(tmp_path, silicon: str = "si-test-1", original: str = "ok-test-2"):
     path = tmp_path / "secrets.json"
     path.write_text(
         json.dumps({"SILICONFLOW_API_KEY": silicon, "ORIGINAL_API_KEY": original}),
