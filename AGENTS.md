@@ -6,9 +6,9 @@
 
 - **Python 3.12**（本机路径 `C:\Users\wei-r\AppData\Local\Programs\Python\Python312\python.exe`）。
 - 依赖：`openai`（API 调用）、`torch`（score 网络）。用 `requirements.txt` 或 `pyproject.toml` 声明。
-- API endpoint 与模型 id 常量（重建 `config.py` 时照此填写；**key 一律从环境变量读** `SILICONFLOW_API_KEY` / `ORIGINAL_API_KEY`，本地 `.env` 文件已被 `.gitignore` 忽略。**严禁在代码里硬编码任何密钥。**）：
+- API endpoint 与模型 id 常量（重建 `config.py` 时照此填写；**key 由 `config.load_secrets()` 从 `~/.agentrouter/secrets.json` 读** `SILICONFLOW_API_KEY` / `ORIGINAL_API_KEY`，**严禁走环境变量**（DSH 执行环境会剥掉含 KEY 的变量）。**严禁在代码里硬编码或打印任何密钥。**）：
 
-  | endpoint 名 | baseURL | key 环境变量 |
+  | endpoint 名 | baseURL | key 字段名 |
   |---|---|---|
   | `siliconflow` | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
   | `original` | `http://113.46.219.251/v1` | `ORIGINAL_API_KEY` |
@@ -32,8 +32,7 @@
 | 文件/模块 | 职责 |
 |---|---|
 | `schema.py` | 数据模型（ModelProfile / DeviceState / StepState） |
-| `config.py` | 模型画像 + 设备清单 + API endpoint（key 走环境变量，token/s 实测值在此） |
-| `benchmark.py` | 自建 benchmark（single/multi × 3 难度，每步 GT 脚本可验） |
+| `config.py` | 模型画像 + API endpoint + `load_secrets()`（key 读 `~/.agentrouter/secrets.json`，token/s 实测值在此） |
 | `answer_table.py` | 离线答案表 |
 | `context_encoder.py` | 上下文结构化特征（方案 C） |
 | `router.py` | score 网络（轻量 MLP ≤ 几万参数，前向 ≤ 1ms） |
@@ -46,7 +45,7 @@
 ## 4. 关键约定（务必遵守）
 
 1. **模型速度**用 `input_tps` / `output_tps`（实测值在 `config.py`），**参数量 `param_b` 只用于内存预估，不作速度代理**；禁止"弱快强慢"假设。
-2. **答案表 schema**：`answer_table[task][step][model_id] = (correct, input_tokens, output_tokens, latency_ms)`；`input_tokens/output_tokens` 用 API 的 `usage` 字段；`latency_ms` 仅供延迟对比、不进 V。
+2. **答案表 schema**：`answer_table[prefix][model_id] = (correct, input_tokens, output_tokens, latency_ms)`；`input_tokens/output_tokens` 用 API 的 `usage` 字段；`latency_ms` 仅供延迟对比、不进 V。
 3. **训练价值**：`V = w_q·correct − w_d·(input_tokens/input_tps + output_tokens/output_tps)`。
 4. **上下文编码 = 结构化特征**（难度指示/模式/步数/数字规模/上一步对错，第一步默认 0），不是文本 embedding。
 5. **agent fallback 只依赖三个接口**，不 import 真机/星闪/锁库；验收**只验控制流，不验设备选择语义**。
