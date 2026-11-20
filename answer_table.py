@@ -16,12 +16,16 @@ from typing import Dict
 
 @dataclass(frozen=True, slots=True)
 class AnswerEntry:
-    """某模型对某 prefix 的一步跑分结果。"""
+    """某模型对某 prefix 的一步跑分结果。
 
-    correct: bool
-    input_tokens: int
-    output_tokens: int
-    latency_ms: float
+    ``correct`` 为 ``None`` 表示「④b 尚未判定」，是跑分管道（④a）写入的占位值；
+    ④b 接入官方 evaluator 后回填 ``True``/``False``（超时/失败按约定填 ``False``）。
+    """
+
+    correct: bool | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    latency_ms: float = 0.0
 
     def __post_init__(self) -> None:
         if self.input_tokens < 0:
