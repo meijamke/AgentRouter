@@ -32,6 +32,15 @@ def test_answer_entry_rejects_negative_fields():
         AnswerEntry(False, 0, 0, -1.0)
 
 
+def test_answer_entry_correct_is_optional_placeholder():
+    # ④a 跑分管道先占位 correct=None，④b 再回填 True/False。
+    e = AnswerEntry()
+    assert e.correct is None
+    assert e.input_tokens == 0
+    assert e.output_tokens == 0
+    assert e.latency_ms == 0.0
+
+
 def test_answer_table_keying_prefix_then_model():
     table: AnswerTable = new_answer_table()
     assert table == {}
