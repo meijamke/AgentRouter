@@ -340,6 +340,7 @@ def run_pipeline(
     resume: bool = True,
     retry_failed: bool = False,
     limit: int | None = None,
+    delay: float = 0.0,
 ) -> RunSummary:
     """把 ``records``（question_bank 记录）逐个前缀 × 逐个模型跑分并增量落盘。
 
@@ -379,6 +380,8 @@ def run_pipeline(
                 f.flush()
                 new_calls += 1
                 done[key] = line
+                if delay > 0:
+                    time.sleep(delay)
 
     final = load_run_map(path)
     final_ok = sum(1 for r in final.values() if r.get("status") == "ok")
@@ -439,6 +442,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT_S,
         help=f"单次调用超时秒数（默认 {DEFAULT_TIMEOUT_S}，超时判失败）。",
     )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="每次调用之间的间隔秒数（默认 0；撞限流/429 时设 2~5 更温和）。",
+    )
     return parser
 
 
@@ -460,6 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resume=not args.no_resume,
         retry_failed=args.retry_failed,
         limit=args.limit,
+        delay=args.delay,
     )
 
     print(f"runs_path     : {summary.runs_path}")
