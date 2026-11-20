@@ -34,6 +34,7 @@
 | `schema.py` | 数据模型（ModelProfile / DeviceState / StepState） |
 | `config.py` | 模型画像 + API endpoint + `load_secrets()`（key 读 `~/.agentrouter/secrets.json`，token/s 实测值在此） |
 | `answer_table.py` | 离线答案表 |
+| `scoring_pipeline.py` | ④a 答案表跑分管道（prefix → 3 模型 → runs.jsonl，断点续跑） |
 | `context_encoder.py` | 上下文结构化特征（方案 C） |
 | `router.py` | score 网络（轻量 MLP ≤ 几万参数，前向 ≤ 1ms） |
 | `train.py` | ranking loss 监督排序训练 |
