@@ -32,12 +32,12 @@ _WEAK = ModelProfile(
     param_b=8,
 )
 _MEDIUM = ModelProfile(
-    id="model:qwen3-32b:v1",
+    id="model:qwen2.5-32b:v1",
     tier="medium",
-    api_model="Qwen/Qwen3-32B",
+    api_model="Qwen/Qwen2.5-32B-Instruct",
     endpoint="siliconflow",
-    input_tps=63.8,
-    output_tps=49.6,
+    input_tps=38.5,
+    output_tps=48.0,
     param_b=32,
 )
 _STRONG = ModelProfile(
