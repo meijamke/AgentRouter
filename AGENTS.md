@@ -18,7 +18,7 @@
   | 档位 | 画像 id | API 模型名 | endpoint |
   |---|---|---|---|
   | weak | `model:qwen3-8b:v1` | `Qwen/Qwen3-8B` | `siliconflow` |
-  | medium | `model:qwen3-32b:v1` | `Qwen/Qwen3-32B` | `siliconflow` |
+  | medium | `model:qwen2.5-32b:v1` | `Qwen/Qwen2.5-32B-Instruct` | `siliconflow` |
   | strong | `model:deepseek-v4-pro:v1` | `DeepSeek-V4-Pro` | `original` |
 
 ## 2. 构建与测试

@@ -135,7 +135,7 @@ class FakeClient:
         )
 
 
-_MODELS = ["model:qwen3-8b:v1", "model:qwen3-32b:v1"]
+_MODELS = ["model:qwen3-8b:v1", "model:qwen2.5-32b:v1"]
 
 
 # ---------------------------------------------------------------- run_pipeline
@@ -191,9 +191,9 @@ def test_resume_skips_done_and_never_repays(tmp_path: Path):
     assert summary.skipped == 1
     called_models = [m for m, _ in fake.calls]
     assert called_models == [
-        "model:qwen3-32b:v1",  # case_0 的第二个模型（新）
+        "model:qwen2.5-32b:v1",  # case_0 的第二个模型（新）
         "model:qwen3-8b:v1",   # case_1
-        "model:qwen3-32b:v1",  # case_1
+        "model:qwen2.5-32b:v1",  # case_1
     ]
 
     # 第三次运行：全部跳过，0 新增 → 不重复付费。
@@ -211,7 +211,7 @@ def test_retry_failed_only_reruns_failures(tmp_path: Path):
     # 第一次运行用一个会失败的 fake 写入两条：case_0 成功、case_1 超时。
     fake1 = FakeClient({
         "model:qwen3-8b:v1": ok,
-        "model:qwen3-32b:v1": failed,
+        "model:qwen2.5-32b:v1": failed,
     })
     run_pipeline([_record(0), _record(1)], _MODELS, fake1, runs)
 
