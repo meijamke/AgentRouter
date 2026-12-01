@@ -21,32 +21,42 @@ ENDPOINTS: Mapping[str, str] = {
     "original": "http://113.46.219.251/v1",
 }
 
-# 三档模型画像（实测速度见 docs/M1-详细设计.md §2）。
+# 三档模型画像（统一 SiliconFlow；速度 tps 为占位，21:00 重测后回填）。
 _WEAK = ModelProfile(
-    id="model:qwen3-8b:v1",
+    id="model:qwen2.5-7b:v1",
     tier="weak",
-    api_model="Qwen/Qwen3-8B",
+    api_model="Qwen/Qwen2.5-7B-Instruct",
     endpoint="siliconflow",
-    input_tps=431,
-    output_tps=32.3,
-    param_b=8,
+    input_tps=800,
+    output_tps=100.0,
+    param_b=7,
 )
 _MEDIUM = ModelProfile(
-    id="model:qwen2.5-32b:v1",
+    id="model:qwen3.8-27b:v1",
     tier="medium",
-    api_model="Qwen/Qwen2.5-32B-Instruct",
+    api_model="Qwen/Qwen3.8-27B",
     endpoint="siliconflow",
-    input_tps=837,
-    output_tps=48.0,
-    param_b=32,
+    input_tps=800,
+    output_tps=80.0,
+    param_b=27,
 )
 _STRONG = ModelProfile(
-    id="model:deepseek-v4-pro:v1",
+    id="model:deepseek-v4.1-flash:v1",
     tier="strong",
-    api_model="DeepSeek-V4-Pro",
-    endpoint="original",
-    input_tps=136,
-    output_tps=72.2,
+    api_model="deepseek-ai/DeepSeek-V4.1-Flash",
+    endpoint="siliconflow",
+    input_tps=500,
+    output_tps=150.0,
+    param_b=671,
+)
+# judge 画像：独立强模型（不参与三档路由，仅 evaluator 判 correct 用）。
+_JUDGE = ModelProfile(
+    id="model:deepseek-v4-pro:v1",
+    tier="judge",
+    api_model="deepseek-ai/DeepSeek-V4-Pro",
+    endpoint="siliconflow",
+    input_tps=200,
+    output_tps=72.0,
     param_b=671,
 )
 
@@ -57,8 +67,9 @@ MODEL_TIERS: Mapping[str, ModelProfile] = {
     "strong": _STRONG,
 }
 
-# 画像 id → 画像（路由器输出画像 id 排序，按此 key 查）。
-MODEL_PROFILES: Mapping[str, ModelProfile] = {p.id: p for p in MODEL_TIERS.values()}
+# 画像 id → 画像（路由器输出画像 id 排序，按此 key 查；judge 画像额外挂入）。
+MODEL_PROFILES: dict[str, ModelProfile] = {p.id: p for p in MODEL_TIERS.values()}
+MODEL_PROFILES[_JUDGE.id] = _JUDGE
 
 # 密钥文件默认路径（~/.agentrouter/secrets.json）。
 _SECRETS_PATH = Path.home() / ".agentrouter" / "secrets.json"

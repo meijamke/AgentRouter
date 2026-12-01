@@ -135,7 +135,7 @@ class FakeClient:
         )
 
 
-_MODELS = ["model:qwen3-8b:v1", "model:qwen2.5-32b:v1"]
+_MODELS = ["model:qwen2.5-7b:v1", "model:qwen3.8-27b:v1"]
 
 
 # ---------------------------------------------------------------- run_pipeline
@@ -164,7 +164,7 @@ def test_pipeline_writes_runs_and_fills_answer_table(tmp_path: Path):
 
     # 填 answer_table：correct 先占位 None，tokens+latency 已填。
     table = build_answer_table(json.loads(l) for l in lines)
-    entry: AnswerEntry = table["case_0"]["model:qwen3-8b:v1"]
+    entry: AnswerEntry = table["case_0"]["model:qwen2.5-7b:v1"]
     assert entry.correct is None
     assert entry.input_tokens == 10
     assert entry.output_tokens == 5
@@ -182,7 +182,7 @@ def test_pipeline_limit_restricts_prefixes(tmp_path: Path):
 def test_resume_skips_done_and_never_repays(tmp_path: Path):
     runs = tmp_path / "runs.jsonl"
     # 预置一条已跑通的 (case_0, qwen3-8b)。
-    run_pipeline([_record(0)], ["model:qwen3-8b:v1"], FakeClient(), runs)
+    run_pipeline([_record(0)], ["model:qwen2.5-7b:v1"], FakeClient(), runs)
 
     fake = FakeClient()
     # 二次运行全部 2×2：应只补跑剩余 3 个，不重复调用已跑过的。
@@ -191,9 +191,9 @@ def test_resume_skips_done_and_never_repays(tmp_path: Path):
     assert summary.skipped == 1
     called_models = [m for m, _ in fake.calls]
     assert called_models == [
-        "model:qwen2.5-32b:v1",  # case_0 的第二个模型（新）
-        "model:qwen3-8b:v1",   # case_1
-        "model:qwen2.5-32b:v1",  # case_1
+        "model:qwen3.8-27b:v1",  # case_0 的第二个模型（新）
+        "model:qwen2.5-7b:v1",   # case_1
+        "model:qwen3.8-27b:v1",  # case_1
     ]
 
     # 第三次运行：全部跳过，0 新增 → 不重复付费。
@@ -210,8 +210,8 @@ def test_retry_failed_only_reruns_failures(tmp_path: Path):
 
     # 第一次运行用一个会失败的 fake 写入两条：case_0 成功、case_1 超时。
     fake1 = FakeClient({
-        "model:qwen3-8b:v1": ok,
-        "model:qwen2.5-32b:v1": failed,
+        "model:qwen2.5-7b:v1": ok,
+        "model:qwen3.8-27b:v1": failed,
     })
     run_pipeline([_record(0), _record(1)], _MODELS, fake1, runs)
 
@@ -227,8 +227,8 @@ def test_retry_failed_only_reruns_failures(tmp_path: Path):
 
 def test_timeout_result_is_recorded_with_failure_status(tmp_path: Path):
     runs = tmp_path / "runs.jsonl"
-    fake = FakeClient({"model:qwen3-8b:v1": ApiResult(status="timeout", latency_ms=45000.0, error="x")})
-    run_pipeline([_record(0)], ["model:qwen3-8b:v1"], fake, runs)
+    fake = FakeClient({"model:qwen2.5-7b:v1": ApiResult(status="timeout", latency_ms=45000.0, error="x")})
+    run_pipeline([_record(0)], ["model:qwen2.5-7b:v1"], fake, runs)
 
     line = json.loads(runs.read_text(encoding="utf-8").strip())
     assert line["status"] == "timeout"
@@ -236,7 +236,7 @@ def test_timeout_result_is_recorded_with_failure_status(tmp_path: Path):
     assert line["error"] == "x"
 
     table = build_answer_table([line])
-    assert table["case_0"]["model:qwen3-8b:v1"].correct is None
+    assert table["case_0"]["model:qwen2.5-7b:v1"].correct is None
 
 
 # ---------------------------------------------------------------- 路径 & 杂项
