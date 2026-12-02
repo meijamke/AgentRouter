@@ -18,7 +18,7 @@ from schema import ModelProfile
 # endpoint 名 → baseURL。
 ENDPOINTS: Mapping[str, str] = {
     "siliconflow": "https://api.siliconflow.cn/v1",
-    "original": "http://113.46.219.251/v1",
+    "original": "https://113.46.219.251/v1",
 }
 
 # 三档模型画像（统一 SiliconFlow；速度 tps 为占位，21:00 重测后回填）。
@@ -53,8 +53,8 @@ _STRONG = ModelProfile(
 _JUDGE = ModelProfile(
     id="model:deepseek-v4-pro:v1",
     tier="judge",
-    api_model="deepseek-ai/DeepSeek-V4-Pro",
-    endpoint="siliconflow",
+    api_model="DeepSeek-V4-Pro",
+    endpoint="original",
     input_tps=200,
     output_tps=72.0,
     param_b=671,

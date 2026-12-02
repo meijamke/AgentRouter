@@ -21,7 +21,7 @@ def _write_secrets(tmp_path, silicon: str = "si-test-1", original: str = "ok-tes
 
 def test_endpoints_match_design():
     assert ENDPOINTS["siliconflow"] == "https://api.siliconflow.cn/v1"
-    assert ENDPOINTS["original"] == "http://113.46.219.251/v1"
+    assert ENDPOINTS["original"] == "https://113.46.219.251/v1"
 
 
 def test_three_tiers_with_measured_tps_and_params():
@@ -57,8 +57,8 @@ def test_profiles_indexed_by_id():
     assert set(MODEL_PROFILES) == {p.id for p in MODEL_TIERS.values()} | {"model:deepseek-v4-pro:v1"}
     judge = MODEL_PROFILES["model:deepseek-v4-pro:v1"]
     assert judge.tier == "judge"
-    assert judge.api_model == "deepseek-ai/DeepSeek-V4-Pro"
-    assert judge.endpoint == "siliconflow"
+    assert judge.api_model == "DeepSeek-V4-Pro"
+    assert judge.endpoint == "original"
     assert all(isinstance(p, ModelProfile) for p in MODEL_PROFILES.values())
 
 
