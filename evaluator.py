@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -379,6 +380,7 @@ def evaluate_runs(
     judge_model_id: str = DEFAULT_JUDGE_MODEL_ID,
     verdicts_path: Path | str,
     resume: bool = True,
+    delay: float = 0.0,
 ) -> EvaluateSummary:
     """对 run 记录判定 correct 并增量落盘 verdicts.jsonl。
 
@@ -438,6 +440,8 @@ def evaluate_runs(
             f.flush()
             done[key] = line
             new_verdicts += 1
+            if delay > 0:
+                time.sleep(delay)
 
     final = load_verdict_map(path)
     stats = {"true": 0, "false": 0, "none": 0}
@@ -489,6 +493,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"judge 单次调用超时秒数（默认 {DEFAULT_JUDGE_TIMEOUT_S}；长输入需要更长，超时判判不了）。",
     )
     parser.add_argument("--no-resume", action="store_true", help="无视已有 verdicts.jsonl，全量重判。")
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        help="每次 judge 调用后的间隔秒数（默认 0；避免 RPM 限流时设 3~5）。",
+    )
     return parser
 
 
@@ -514,6 +524,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         judge_model_id=args.judge_model,
         verdicts_path=verdicts_path,
         resume=not args.no_resume,
+        delay=args.delay,
     )
 
     table = answer_table_with_correct(
