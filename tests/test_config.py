@@ -31,7 +31,7 @@ def test_three_tiers_with_measured_tps_and_params():
     assert weak.id == "model:qwen2.5-7b:v1"
     assert weak.api_model == "Qwen/Qwen2.5-7B-Instruct"
     assert weak.endpoint == "siliconflow"
-    assert weak.input_tps == 800
+    assert weak.input_tps == 550
     assert weak.output_tps == 100.0
     assert weak.param_b == 7
 
@@ -39,7 +39,7 @@ def test_three_tiers_with_measured_tps_and_params():
     assert medium.id == "model:qwen3.8-27b:v1"
     assert medium.api_model == "Qwen/Qwen3.8-27B"
     assert medium.endpoint == "siliconflow"
-    assert medium.input_tps == 800
+    assert medium.input_tps == 92
     assert medium.output_tps == 80.0
     assert medium.param_b == 27
 
@@ -47,7 +47,7 @@ def test_three_tiers_with_measured_tps_and_params():
     assert strong.id == "model:deepseek-v4.1-flash:v1"
     assert strong.api_model == "deepseek-ai/DeepSeek-V4.1-Flash"
     assert strong.endpoint == "siliconflow"
-    assert strong.input_tps == 500
+    assert strong.input_tps == 467
     assert strong.output_tps == 150.0
     assert strong.param_b == 671
 

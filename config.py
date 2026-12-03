@@ -27,7 +27,7 @@ _WEAK = ModelProfile(
     tier="weak",
     api_model="Qwen/Qwen2.5-7B-Instruct",
     endpoint="siliconflow",
-    input_tps=800,
+    input_tps=550,
     output_tps=100.0,
     param_b=7,
 )
@@ -36,7 +36,7 @@ _MEDIUM = ModelProfile(
     tier="medium",
     api_model="Qwen/Qwen3.8-27B",
     endpoint="siliconflow",
-    input_tps=800,
+    input_tps=92,
     output_tps=80.0,
     param_b=27,
 )
@@ -45,7 +45,7 @@ _STRONG = ModelProfile(
     tier="strong",
     api_model="deepseek-ai/DeepSeek-V4.1-Flash",
     endpoint="siliconflow",
-    input_tps=500,
+    input_tps=467,
     output_tps=150.0,
     param_b=671,
 )
