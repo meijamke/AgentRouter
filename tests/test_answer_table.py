@@ -45,6 +45,6 @@ def test_answer_table_keying_prefix_then_model():
     table: AnswerTable = new_answer_table()
     assert table == {}
     table["prefix_0"] = {
-        "model:qwen3-8b:v1": AnswerEntry(True, 10, 5, 42.0),
+        "model:qwen2.5-7b:v1": AnswerEntry(True, 10, 5, 42.0),
     }
-    assert table["prefix_0"]["model:qwen3-8b:v1"].correct is True
+    assert table["prefix_0"]["model:qwen2.5-7b:v1"].correct is True

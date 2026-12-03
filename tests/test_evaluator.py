@@ -177,9 +177,9 @@ def test_evaluate_runs_backfills_correct_and_carries_tokens(tmp_path: Path):
     summary = evaluate_runs(
         records,
         [
-            _run("case_0", "model:qwen3-8b:v1"),          # ok qmsum → judge True
-            _run("case_1", "model:qwen3-8b:v1", status="timeout", raw=""),  # failed → False
-            _run("case_2", "model:qwen3-8b:v1", status="ok"),  # 缺 record → None
+            _run("case_0", "model:qwen2.5-7b:v1"),          # ok qmsum → judge True
+            _run("case_1", "model:qwen2.5-7b:v1", status="timeout", raw=""),  # failed → False
+            _run("case_2", "model:qwen2.5-7b:v1", status="ok"),  # 缺 record → None
         ],
         client=client,
         judge_model_id=DEFAULT_JUDGE_MODEL_ID,
@@ -191,15 +191,15 @@ def test_evaluate_runs_backfills_correct_and_carries_tokens(tmp_path: Path):
     assert summary.unjudgeable == 1
 
     final = load_verdict_map(verdicts)
-    assert final[("case_0", "model:qwen3-8b:v1")]["correct"] is True
-    assert final[("case_1", "model:qwen3-8b:v1")]["correct"] is False
-    assert final[("case_2", "model:qwen3-8b:v1")]["correct"] is None
+    assert final[("case_0", "model:qwen2.5-7b:v1")]["correct"] is True
+    assert final[("case_1", "model:qwen2.5-7b:v1")]["correct"] is False
+    assert final[("case_2", "model:qwen2.5-7b:v1")]["correct"] is None
 
     table = answer_table_with_correct(
-        [_run("case_0", "model:qwen3-8b:v1")],
+        [_run("case_0", "model:qwen2.5-7b:v1")],
         final.values(),
     )
-    entry: AnswerEntry = table["case_0"]["model:qwen3-8b:v1"]
+    entry: AnswerEntry = table["case_0"]["model:qwen2.5-7b:v1"]
     assert entry.correct is True
     assert entry.input_tokens == 100
     assert entry.output_tokens == 50
@@ -213,7 +213,7 @@ def test_evaluate_runs_resume_skips_judged(tmp_path: Path):
     )
     records = {"case_0": _record("qmsum")}
     verdicts = tmp_path / "verdicts.jsonl"
-    runs = [_run("case_0", "model:qwen3-8b:v1")]
+    runs = [_run("case_0", "model:qwen2.5-7b:v1")]
 
     evaluate_runs(records, runs, client=client, verdicts_path=verdicts)
     assert len(client.calls) == 1
@@ -228,7 +228,7 @@ def test_evaluate_runs_resume_skips_judged(tmp_path: Path):
 
 def test_answer_table_keeps_none_without_verdict():
     table = answer_table_with_correct(
-        [_run("case_0", "model:qwen3-8b:v1")],
+        [_run("case_0", "model:qwen2.5-7b:v1")],
         [],  # 无判定
     )
-    assert table["case_0"]["model:qwen3-8b:v1"].correct is None
+    assert table["case_0"]["model:qwen2.5-7b:v1"].correct is None

@@ -20,7 +20,7 @@ class ModelProfile:
 
     id: str  # 画像 id，全局唯一："model:<名称>:v<版本>"
     tier: str  # 档位：weak / medium / strong
-    api_model: str  # 真实 API 模型名，如 "Qwen/Qwen3-8B"
+    api_model: str  # 真实 API 模型名，如 "Qwen/Qwen2.5-7B-Instruct"
     endpoint: str  # endpoint 名（见 config.ENDPOINTS）
     input_tps: float  # 实测输入 token/s
     output_tps: float  # 实测输出 token/s
