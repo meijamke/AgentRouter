@@ -11,15 +11,16 @@
   | endpoint 名 | baseURL | key 字段名 |
   |---|---|---|
   | `siliconflow` | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
-  | `original` | `http://113.46.219.251/v1` | `ORIGINAL_API_KEY` |
+  | `original` | `https://113.46.219.251/v1` | `ORIGINAL_API_KEY` |
 
-  模型 id 命名：画像 id 用 `model:<名称>:v<版本>` 格式，三档映射如下：
+  模型 id 命名：画像 id 用 `model:<名称>:v<版本>` 格式，三档映射如下（2026-12-03 定版）：
 
   | 档位 | 画像 id | API 模型名 | endpoint |
   |---|---|---|---|
-  | weak | `model:qwen3-8b:v1` | `Qwen/Qwen3-8B` | `siliconflow` |
-  | medium | `model:qwen2.5-32b:v1` | `Qwen/Qwen2.5-32B-Instruct` | `siliconflow` |
-  | strong | `model:deepseek-v4-pro:v1` | `DeepSeek-V4-Pro` | `original` |
+  | weak | `model:qwen2.5-7b:v1` | `Qwen/Qwen2.5-7B-Instruct` | `siliconflow` |
+  | medium | `model:qwen3.8-27b:v1` | `Qwen/Qwen3.8-27B` | `siliconflow` |
+  | strong | `model:deepseek-v4.1-flash:v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `siliconflow` |
+  | judge（单独画像，不进三档）| `model:deepseek-v4-pro:v1` | `DeepSeek-V4-Pro` | `original` |
 
 ## 2. 构建与测试
 
