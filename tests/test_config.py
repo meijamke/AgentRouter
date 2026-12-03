@@ -36,12 +36,12 @@ def test_three_tiers_with_measured_tps_and_params():
     assert weak.param_b == 7
 
     medium = MODEL_TIERS["medium"]
-    assert medium.id == "model:qwen3.8-27b:v1"
-    assert medium.api_model == "Qwen/Qwen3.8-27B"
+    assert medium.id == "model:qwen2.5-32b:v1"
+    assert medium.api_model == "Qwen/Qwen2.5-32B-Instruct"
     assert medium.endpoint == "siliconflow"
-    assert medium.input_tps == 92
+    assert medium.input_tps == 500
     assert medium.output_tps == 80.0
-    assert medium.param_b == 27
+    assert medium.param_b == 32
 
     strong = MODEL_TIERS["strong"]
     assert strong.id == "model:deepseek-v4.1-flash:v1"
