@@ -36,7 +36,7 @@ _MEDIUM = ModelProfile(
     tier="medium",
     api_model="Qwen/Qwen2.5-32B-Instruct",
     endpoint="siliconflow",
-    input_tps=500,
+    input_tps=539,
     output_tps=80.0,
     param_b=32,
 )

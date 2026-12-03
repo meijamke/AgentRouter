@@ -39,7 +39,7 @@ def test_three_tiers_with_measured_tps_and_params():
     assert medium.id == "model:qwen2.5-32b:v1"
     assert medium.api_model == "Qwen/Qwen2.5-32B-Instruct"
     assert medium.endpoint == "siliconflow"
-    assert medium.input_tps == 500
+    assert medium.input_tps == 539
     assert medium.output_tps == 80.0
     assert medium.param_b == 32
 
