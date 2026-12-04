@@ -35,8 +35,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -123,11 +125,13 @@ def _run_cmd(
     cwd: Path | str | None = None,
     timeout: float,
     env: Mapping[str, str] | None = None,
+    max_output: int = 4000,
 ) -> dict[str, Any]:
     """用参数列表跑一个外部命令，**绝不走 shell**；捕获输出并带上限。
 
-    返回 ``{exit, stdout, stderr, timed_out}``；stdout/stderr 截断到 4000 字符
-    以免把日志塞爆 verdicts。超时/找不到命令统一抛 :class:`ExecutionError`。
+    返回 ``{exit, stdout, stderr, timed_out}``；stdout/stderr 各截断到 ``max_output``
+    字符以免把日志塞爆 verdicts（跑测试需要完整日志解析的调用会调大该值）。超时/找不到
+    命令统一抛 :class:`ExecutionError`。
     """
     try:
         proc = subprocess.run(
@@ -135,6 +139,8 @@ def _run_cmd(
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=dict(env) if env is not None else None,
         )
@@ -144,8 +150,8 @@ def _run_cmd(
         raise ExecutionError(f"命令超时（>{timeout:.0f}s）：{' '.join(args)}") from exc
     return {
         "exit": proc.returncode,
-        "stdout": (proc.stdout or "")[-4000:],
-        "stderr": (proc.stderr or "")[-4000:],
+        "stdout": (proc.stdout or "")[-max_output:],
+        "stderr": (proc.stderr or "")[-max_output:],
         "timed_out": False,
     }
 
@@ -160,6 +166,77 @@ def _ensure_git() -> str:
     if result["exit"] != 0:
         raise ExecutionError(f"git --version 失败：{result['stderr'][:200]}")
     return git
+
+
+# ---------------------------------------------------------------- git clone 镜像 + 重试
+
+# clone 候选（{repo} 占位）：镜像在前、原站 github.com 最后回退。worker 实测（2026-12-04，
+# 真 git clone django 仓库）：
+#   - gitclone.com：info/refs 超时，不可用；
+#   - ghfast.top：info/refs 返回 200，但真 git clone 挂死（0 数据），已移除；
+#   - gh-proxy.com：clone 成功（~16s shallow）；
+#   - github.com：clone 成功，但网络时好时坏（Connection reset），作最后回退。
+GIT_CLONE_MIRRORS: tuple[str, ...] = (
+    "https://gh-proxy.com/https://github.com/{repo}",
+    "https://github.com/{repo}",
+)
+
+# 每个候选 URL 的网络类错误重试次数（镜像失败回退下一个候选，最后回退原站）。
+GIT_CLONE_ATTEMPTS = 3
+
+# 单次 fetch 的硬超时（秒）：网络挂死（连接建立但不回数据）不会走错误关键字，只能靠超时兜底，
+# 超时按「网络类错误」重试下一个候选。浅拉取单个 base_commit 传输量小（几十 MB），健康连接
+# 10~30s 内完成，180s 足够大仓库，也避免挂死拖太久不换候选。
+GIT_CLONE_TIMEOUT_S = 180
+
+# 判定「网络类错误」的 git 报错关键字（小写匹配），这类错误才重试 / 换镜像；
+# 非网络错误（如 repo 不存在 404、鉴权 403）不重试，直接换下一个候选。
+_NETWORK_ERROR_HINTS = (
+    "connection reset",
+    "could not connect",
+    "failed to connect",
+    "recv failure",
+    "timed out",
+    "operation timed out",
+    "could not resolve host",
+    "unable to access",
+    "early eof",
+    "remote end hung up",
+    "the requested url returned error: 5",
+)
+
+
+def _is_network_error(text: str) -> bool:
+    """git 报错是否网络类（据此决定重试 / 换镜像，而非把非网络错误当网络抖动静默吞掉）。"""
+    low = (text or "").lower()
+    return any(hint in low for hint in _NETWORK_ERROR_HINTS)
+
+
+def _candidate_clone_urls(repo: str) -> list[str]:
+    """owner/name → 候选 clone URL 列表（镜像在前，原站 github.com 最后回退）。
+
+    可经 ``AGENTROUTER_GIT_MIRRORS`` 环境变量覆盖（逗号分隔，含 ``{repo}`` 占位），
+    供 operator 按自身网络动态调顺序。
+    """
+    env = os.environ.get("AGENTROUTER_GIT_MIRRORS")
+    templates = tuple(t.strip() for t in env.split(",") if t.strip()) if env else GIT_CLONE_MIRRORS
+    return [t.format(repo=repo) for t in templates]
+
+
+def _rmtree(path: Path) -> None:
+    """删除失败 clone 留下的半成品目录（重试前必须清空，否则 git clone 报 already exists）。"""
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _is_retryable_clone_error(text: str) -> bool:
+    """clone/fetch 失败是否按「网络/超时」重试（换镜像/退避），而非非网络错误直接放弃该候选。
+
+    网络挂死（连接建立但不回数据）不会落到错误关键字，只能靠 subprocess 超时兜底，其报错
+    文本是中文「命令超时」——所以这里把超时也归入可重试。
+    """
+    low = (text or "").lower()
+    return _is_network_error(text) or "超时" in text or "timed out" in low or "timeout" in low
 
 
 # ---------------------------------------------------------------- SWE-bench 本地执行
@@ -202,6 +279,82 @@ def _parse_test_list(value: Any) -> list[str]:
     if not isinstance(parsed, list):
         raise ValueError(f"测试列表应为 JSON 数组：{value!r}")
     return [str(x) for x in parsed]
+
+
+# ---------------------------------------------------------------- django 测试指令（复刻官方 get_test_directives）
+
+_DJANGO_NON_TEST_EXTS = (
+    ".json", ".png", ".csv", ".txt", ".md", ".yml", ".yaml", ".toml", ".jpg", ".jpeg",
+)
+
+
+def _django_module_directives(test_patch: str) -> list[str]:
+    """复刻官方 ``get_test_directives`` 的 django 分支：从 test_patch 捞要跑的测试模块。
+
+    django 的 F2P/P2P 是 ``test_method (module.path.Class)`` 形态，不能直接喂 pytest；
+    官方做法是解析 test_patch 里 ``diff --git a/… b/<path>``，去掉 ``tests/`` 前缀、
+    ``.py`` 后缀、把 ``/`` 换成 ``.``，得到模块指令（如 ``model_forms.tests``），再交给
+    ``tests/runtests.py`` 跑整个模块。
+    """
+    directives: list[str] = []
+    text = (test_patch or "").replace("\r\n", "\n")
+    for m in re.finditer(r"^diff --git a/.* b/(.+)$", text, re.MULTILINE):
+        d = m.group(1)
+        if any(d.endswith(ext) for ext in _DJANGO_NON_TEST_EXTS):
+            continue
+        if d.endswith(".py"):
+            d = d[:-3]
+        if d.startswith("tests/"):
+            d = d[len("tests/"):]
+        d = d.replace("/", ".")
+        if d and d not in directives:
+            directives.append(d)
+    return directives
+
+
+def _parse_django_log(log: str) -> dict[str, str]:
+    """解析 django unittest runner 输出到 ``{label: passed|failed|error|skipped}``。
+
+    复刻官方 swebench ``parse_log_django`` 的口径，并补齐一处官方漏判：带 docstring 的
+    用例，unittest ``--verbosity 2`` 会先打一行方法名（``test_foo (module.Class)``，无状态），
+    紧接着用 docstring 首行打结果行（``Docstring ... ok``）。官方只取结果行 → docstring 作
+    key，而 F2P/P2P 里同一用例既有 docstring 也有方法名两种 key。这里把紧挨着的方法名也
+    映射到同一结果，两边都能对上。``skipped`` 允许带原因（``... skipped 'reason'``）。
+    """
+    status: dict[str, str] = {}
+    current_method: str | None = None
+    method_re = re.compile(r"^test_\w+ \([^)]+\)$")
+    suffixes = (
+        (" ... ok", "passed"),
+        (" ... expected failure", "passed"),
+        (" ... FAIL", "failed"),
+        (" ... unexpected success", "failed"),
+        (" ... ERROR", "error"),
+    )
+    for raw in (log or "").splitlines():
+        line = raw.strip()
+        label = None
+        kind = None
+        if " ... skipped" in line:
+            label = line.split(" ... skipped")[0].strip()
+            kind = "skipped"
+        else:
+            for suf, k in suffixes:
+                if line.endswith(suf):
+                    label = line[: -len(suf)].strip()
+                    kind = k
+                    break
+        if kind is not None:
+            status[label] = kind
+            # docstring 用例：把紧挨方法名行也映射到同一结果。
+            if current_method is not None and current_method != label:
+                status[current_method] = kind
+            current_method = None
+            continue
+        if method_re.match(line):
+            # 方法名行（startTest 输出），等它下一行（结果行）再回填状态。
+            current_method = line
+    return status
 
 
 def materialize_swebench_instances(
@@ -247,19 +400,55 @@ def _parse_install_command(command: str) -> list[str] | None:
     return None
 
 
+def git_apply_check(
+    git: str,
+    repo_dir: Path | str,
+    patch: str,
+    *,
+    timeout: float = 120.0,
+) -> tuple[bool, str]:
+    """在 ``repo_dir`` 上跑 ``git apply --check``（参数列表，不 shell）。
+
+    返回 ``(ok, detail)``；``ok=False`` 时 ``detail`` 是 git 报错（截断到 1000 字符），
+    可直接回喂 LLM 做「纠正」。不在此处做 unified-diff 格式校验（调用方先
+    :func:`validate_unified_diff`）。
+    """
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
+    ) as f:
+        # newline="\n"：Windows 文本模式默认把写入的 \n 翻成 \r\n，会污染 patch 导致
+        # git apply --check 上下文对不上（"patch does not apply"）。这里强制只写 LF。
+        f.write(patch)
+        if not patch.endswith("\n"):
+            # extract_unified_diff 会 strip 掉结尾换行，而 `git apply` 对不带结尾换行的
+            # 最后一行进 "corrupt patch" 报错——补一个换行再校验。
+            f.write("\n")
+        patch_path = f.name
+    try:
+        check = _run_cmd([git, "-C", str(repo_dir), "apply", "--check", patch_path], timeout=timeout)
+        if check["exit"] == 0:
+            return True, ""
+        detail = ((check["stderr"] or check["stdout"]) or "").strip()
+        return False, detail[-1000:]
+    finally:
+        Path(patch_path).unlink(missing_ok=True)
+
+
 class SwebenchLocalEvaluator:
     """SWE-bench Verified 官方 ``resolved`` 的本地复刻（git + venv + pytest，无 Docker）。
 
-    步骤：git clone → checkout base_commit → apply test_patch → apply candidate patch
-    → per-repo venv（可 ``--system-site-packages``）→ install → pytest 跑
-    FAIL_TO_PASS / PASS_TO_PASS → ``resolved = F2P 全过 且 P2P 无回归``。
+    步骤：init + 浅拉取 pin 的 base_commit（镜像候选 + 网络重试）→ apply test_patch →
+    apply candidate patch → per-repo venv（可 ``--system-site-packages``）→ install →
+    pytest 跑 FAIL_TO_PASS / PASS_TO_PASS → ``resolved = F2P 全过 且 P2P 无回归``。
 
-    安全：clone 只认完整 40 位 hex commit（pin）；install 走 allowlist；全程参数列表。
+    安全：base_commit 只认完整 40 位 hex commit（pin，且浅拉取单个 commit，不拉历史）；
+    install 走 allowlist；全程参数列表，绝不 shell。
 
-    口径说明：F2P/P2P 逐条用 pytest node-id 执行。SWE-bench_Verified 里 pytest 风格
-    指令（多数 astropy 等）直接对齐；django 的测试指令是 Django test label（非 pytest
-    node-id），本 runner 会判「判不了」（collection 错误 → ``correct=None``），而非误报
-    失败。要对齐官方测试命令需再接 swebench 的 ``make_test_spec``（见 PR 自审）。
+    口径说明：pytest 风格指令（多数 astropy 等）逐条 pytest node-id 执行；django 的测试
+    指令是 Django test label，走官方 ``tests/runtests.py`` 跑整个测试模块并解析 unittest
+    日志比对 F2P/P2P。
     """
 
     def __init__(self, *, git: str | None = None) -> None:
@@ -317,29 +506,68 @@ class SwebenchLocalEvaluator:
         evidence: dict[str, Any],
     ) -> None:
         repo_url = instance.repo
-        if re.fullmatch(r"[\w.-]+/[\w.-]+", instance.repo):
-            # SWE-bench 的 repo 是 owner/name（如 django/django），git clone 需要补全 URL。
-            repo_url = f"https://github.com/{instance.repo}"
-        elif not Path(instance.repo).exists():
+        if Path(instance.repo).exists():
+            # 本地路径（单测/离线复现）：只试一次，不套镜像。
+            candidates = [str(Path(instance.repo).resolve())]
+        elif re.fullmatch(r"[\w.-]+/[\w.-]+", instance.repo):
+            candidates = _candidate_clone_urls(instance.repo)
+        else:
             raise ExecutionError(f"repo 既不是 owner/name 也不是本地路径：{instance.repo!r}")
 
-        result = _run_cmd(
-            [self.git, "clone", "--quiet", repo_url, str(repo_dir)],
-            timeout=max(timeout_s, 600),
-        )
-        if result["exit"] != 0:
-            raise ExecutionError(f"git clone 失败：{(result['stderr'] or result['stdout'])[:300]}")
-        evidence["clone"] = "ok"
-
-        co = _run_cmd([self.git, "-C", str(repo_dir), "checkout", "--quiet", instance.base_commit], timeout=300)
-        if co["exit"] != 0:
-            raise ExecutionError(f"checkout base_commit {instance.base_commit} 失败：{co['stderr'][:300]}")
+        cloned: str | None = None
+        last_err = ""
+        for url in candidates:
+            for attempt in range(1, GIT_CLONE_ATTEMPTS + 1):
+                _rmtree(repo_dir)
+                err = self._fetch_base_commit(url, repo_dir, instance.base_commit)
+                if err is None:
+                    cloned = url
+                    break
+                last_err = err[:300]
+                if _is_retryable_clone_error(err):
+                    if attempt < GIT_CLONE_ATTEMPTS:
+                        time.sleep(min(2 ** attempt, 8))  # 指数退避
+                    continue
+                # 非网络/超时错误（镜像 404 / repo 不存在 / SHA 该镜像没有）：换下一个候选。
+                break
+            if cloned:
+                break
+        if cloned is None:
+            raise ExecutionError(f"git clone 全部候选失败（最后错误：{last_err[:200]}）")
+        evidence["clone"] = cloned
         evidence["base_commit"] = instance.base_commit
 
         if instance.test_patch.strip():
             self._git_apply(repo_dir, instance.test_patch, timeout_s, evidence, label="test_patch")
         if patch.strip():
             self._git_apply(repo_dir, patch, timeout_s, evidence, label="candidate_patch")
+
+    def _fetch_base_commit(self, url: str, repo_dir: Path, base_commit: str) -> str | None:
+        """``init`` + 浅拉取 pin 的 base_commit + ``checkout``；成功返回 ``None``，失败返回错误文本。
+
+        SWE-bench 只改工作树、跑测试，不需要提交历史；浅拉取单个 base_commit 比全量
+        ``git clone`` 快一个量级，也绕开大仓库全量传输在网络抖动时的挂死。``core.autocrlf
+        =false`` 让工作树保持 LF，否则 Windows 默认把 CRLF 转换后 ``git apply``（LF patch）
+        会因为上下文行尾不一致而报「patch does not apply」。
+        """
+        steps = [
+            ([self.git, "init", "--quiet", str(repo_dir)], 60),
+            ([self.git, "-C", str(repo_dir), "remote", "add", "origin", url], 60),
+            ([self.git, "-C", str(repo_dir), "config", "core.autocrlf", "false"], 60),
+            (
+                [self.git, "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", base_commit],
+                GIT_CLONE_TIMEOUT_S,
+            ),
+            ([self.git, "-C", str(repo_dir), "checkout", "--quiet", base_commit], 300),
+        ]
+        for args, timeout in steps:
+            try:
+                r = _run_cmd(args, timeout=timeout)
+            except ExecutionError as exc:
+                return str(exc)
+            if r["exit"] != 0:
+                return ((r["stderr"] or r["stdout"]) or "未知错误").strip()
+        return None
 
     def _git_apply(
         self,
@@ -353,17 +581,20 @@ class SwebenchLocalEvaluator:
         ok, why = validate_unified_diff(patch)
         if not ok:
             raise ExecutionError(f"{label} 不是合法 unified diff：{why}")
+        ok, detail = git_apply_check(self.git, repo_dir, patch)
+        if not ok:
+            raise ExecutionError(f"{label} git apply --check 失败：{detail[:400]}")
         import tempfile
 
-        with tempfile.NamedTemporaryFile("w", suffix=".diff", delete=False, encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
+        ) as f:
+            # newline="\n"：避免 Windows 文本模式把 \n 翻成 \r\n 污染 patch。
             f.write(patch)
+            if not patch.endswith("\n"):
+                f.write("\n")
             patch_path = f.name
         try:
-            check = _run_cmd(
-                [self.git, "-C", str(repo_dir), "apply", "--check", patch_path], timeout=120
-            )
-            if check["exit"] != 0:
-                raise ExecutionError(f"{label} git apply --check 失败：{(check['stderr'] or check['stdout'])[:400]}")
             applied = _run_cmd([self.git, "-C", str(repo_dir), "apply", patch_path], timeout=120)
             if applied["exit"] != 0:
                 raise ExecutionError(f"{label} git apply 失败：{applied['stderr'][:400]}")
@@ -419,6 +650,8 @@ class SwebenchLocalEvaluator:
         timeout_s: float,
         evidence: dict[str, Any],
     ) -> tuple[bool, dict[str, Any]]:
+        if instance.repo == "django/django":
+            return self._run_django_tests(instance, repo_dir, vpy, timeout_s, evidence)
         f2p = self._pytest_nodes(repo_dir, vpy, list(instance.fail_to_pass), timeout_s)
         p2p = self._pytest_nodes(repo_dir, vpy, list(instance.pass_to_pass), timeout_s)
         # 收集错误（exit 2/3/4/5）≠ 测试失败：跑都没跑成，不能判 False，应判「判不了」。
@@ -436,6 +669,57 @@ class SwebenchLocalEvaluator:
             "f2p_failed": [n for n, s in f2p.items() if s == "failed"],
             "p2p_passed": len(p2p_passed),
             "p2p_failed": [n for n, s in p2p.items() if s == "failed"],
+        }
+
+    def _run_django_tests(
+        self,
+        instance: SwebenchInstance,
+        repo_dir: Path,
+        vpy: Path,
+        timeout_s: float,
+        evidence: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
+        """复刻官方 django 跑法：``tests/runtests.py --verbosity 2 <模块指令>`` + 解析日志。
+
+        模块指令从 ``test_patch`` 解析（官方 ``get_test_directives``），一次跑整个测试模块，
+        覆盖 F2P 与 P2P。日志里找不到某条 F2P/P2P → 判「判不了」（不猜）。
+        """
+        directives = _django_module_directives(instance.test_patch)
+        if not directives:
+            raise ExecutionError("django 实例但 test_patch 解析不出测试模块指令，判不了")
+        status: dict[str, str] = {}
+        for directive in directives:
+            r = _run_cmd(
+                [str(vpy), "tests/runtests.py", "--verbosity", "2", directive],
+                cwd=repo_dir,
+                timeout=timeout_s,
+                max_output=8_000_000,  # django 整个测试模块日志可达几十 KB，截 4000 会漏掉前部 label
+            )
+            status.update(_parse_django_log(r["stdout"]))
+            status.update(_parse_django_log(r["stderr"]))
+        evidence["django_directives"] = directives
+
+        def lookup(label: str) -> str:
+            return status.get(label, "missing")
+
+        f2p = {t: lookup(t) for t in instance.fail_to_pass}
+        p2p = {t: lookup(t) for t in instance.pass_to_pass}
+        missing = [n for n, s in {**f2p, **p2p}.items() if s == "missing"]
+        if missing:
+            raise ExecutionError(
+                f"django 测试日志里找不到这些 label（判不了）：{missing[:5]}"
+            )
+        # 官方 resolved 口径：F2P 全过 且 P2P 无回归。P2P 的 skipped 既不算过也不算回归
+        # （官方 compute_pass_to_pass 只数 success/failure），所以只要求没有 failed/error。
+        f2p_passed = [n for n, s in f2p.items() if s == "passed"]
+        p2p_failed = [n for n, s in p2p.items() if s in ("failed", "error")]
+        resolved = len(f2p_passed) == len(instance.fail_to_pass) and not p2p_failed
+        return resolved, {
+            "f2p_passed": len(f2p_passed),
+            "f2p_failed": [n for n, s in f2p.items() if s == "failed"],
+            "p2p_passed": len([n for n, s in p2p.items() if s == "passed"]),
+            "p2p_failed": p2p_failed,
+            "p2p_skipped": len([n for n, s in p2p.items() if s == "skipped"]),
         }
 
     def _pytest_nodes(
@@ -658,8 +942,20 @@ class StructuredResponder:
         self.model_id = model_id
         self.max_attempts = max_attempts
 
-    def respond_swebench_patch(self, messages: Sequence[Mapping[str, Any]]) -> str | None:
-        """对 swebench prefix 产出 unified diff patch；抽不出合法 patch 就回喂重试。"""
+    def respond_swebench_patch(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        repo_dir: Path | str | None = None,
+        git: str | None = None,
+    ) -> str | None:
+        """对 swebench prefix 产出 unified diff patch；抽不出合法 patch / ``git apply --check``
+        失败就回喂错误重试（上限 ``max_attempts``），全失败返回 ``None``。
+
+        - ``repo_dir`` 给定时，除校验 unified diff 格式外，还在此仓库上跑
+          ``git apply --check``，把 git 报错回喂 LLM 纠正 hunk 行号；
+        - ``repo_dir=None`` 时只按 unified diff 格式校验（供无仓库环境的最小重试）。
+        """
         convo: list[dict[str, Any]] = [dict(m) for m in messages]
         convo.append({"role": "user", "content": SWEBENCH_PATCH_INSTRUCTION})
         for _ in range(self.max_attempts):
@@ -668,10 +964,23 @@ class StructuredResponder:
                 return None
             raw = getattr(result, "raw_output", "") or ""
             patch = extract_unified_diff(raw)
+            feedback: str | None = None
+            if patch is None:
+                feedback = _PATCH_RETRY_FEEDBACK
+            elif repo_dir is not None and git is not None:
+                ok, detail = git_apply_check(git, repo_dir, patch)
+                if not ok:
+                    patch = None
+                    feedback = (
+                        "Your patch failed `git apply --check` with:\n"
+                        + detail
+                        + "\nFix the hunk line numbers / context and output ONLY the "
+                        "corrected unified diff (start with `diff --git`, include `@@` hunks)."
+                    )
             if patch is not None:
                 return patch
             convo.append({"role": "assistant", "content": raw})
-            convo.append({"role": "user", "content": _PATCH_RETRY_FEEDBACK})
+            convo.append({"role": "user", "content": feedback or _PATCH_RETRY_FEEDBACK})
         return None
 
 
