@@ -18,7 +18,7 @@
   | 档位 | 画像 id | API 模型名 | endpoint |
   |---|---|---|---|
   | weak | `model:qwen2.5-7b:v1` | `Qwen/Qwen2.5-7B-Instruct` | `siliconflow` |
-  | medium | `model:qwen3.8-27b:v1` | `Qwen/Qwen3.8-27B` | `siliconflow` |
+  | medium | `model:qwen2.5-32b:v1` | `Qwen/Qwen2.5-32B-Instruct` | `siliconflow` |
   | strong | `model:deepseek-v4.1-flash:v1` | `deepseek-ai/DeepSeek-V4.1-Flash` | `siliconflow` |
   | judge（单独画像，不进三档）| `model:deepseek-v4-pro:v1` | `DeepSeek-V4-Pro` | `original` |
 

@@ -1,7 +1,7 @@
 """答案表跑分管道（docs/M1-详细设计.md §3、§10 工单④a）。
 
 把 TwinRouterBench 的每个 router-visible ``prefix``（messages）灌给三档模型
-（Qwen2.5-7B / Qwen3.8-27B / DeepSeek-V4.1-Flash，见 config.MODEL_TIERS），每次真实 API 调用记录：
+（Qwen2.5-7B / Qwen2.5-32B / DeepSeek-V4.1-Flash，见 config.MODEL_TIERS），每次真实 API 调用记录：
 
 - ``raw_output``：模型原始输出（供④b 判 correct）；
 - ``input_tokens`` / ``output_tokens``：API ``usage`` 字段；
