@@ -23,9 +23,9 @@ from train import (
     strong_first_rate,
 )
 
-WEAK = "model:qwen3-8b:v1"
+WEAK = "model:qwen2.5-7b:v1"
 MED = "model:qwen2.5-32b:v1"
-STR = "model:deepseek-v4-pro:v1"
+STR = "model:deepseek-v4.1-flash:v1"
 MODELS = [WEAK, MED, STR]
 
 
@@ -184,9 +184,9 @@ def test_build_queries_feature_dim_is_input_dim():
 def test_quality_and_speed_only_orders():
     table = _answer_table()
     q = build_queries(table, _records(), {"x": {}})[0]
-    # speed-only：时延升序。真实配置里 strong 输入 tps 最低 → 时延最大 → 排最后。
+    # speed-only：时延升序。当前配置下 medium 时延最大（input_tps 539 + output_tps 80 最低）→ 排最后。
     speed = speed_only_order(q)
-    assert speed[-1] == STR
+    assert speed[-1] == MED
     # quality-only：无画像时全 0，顺序稳定。
     assert len(quality_only_order(q, {})) == 3
 

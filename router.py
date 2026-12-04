@@ -28,7 +28,7 @@ INPUT_DIM = CONTEXT_DIM + PROFILE_DIM  # 16
 HIDDEN = 128  # 隐藏层宽度（128-128）
 
 # 画像特征归一化参考。
-_TPS_REF = 100.0  # token/s ÷100 → ~[0.13, 0.72]
+_TPS_REF = 1000.0  # token/s ÷1000 → [0,1]（当前实测 input_tps 约 467~550）
 _PARAM_REF = 1000.0  # log10(param_b+1)/log10(1000) → [0,1]
 
 
