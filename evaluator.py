@@ -19,9 +19,11 @@ mtRAG                         官方 open-ended answer judge（LLM 判 faithfuln
 QMSum                         官方 open-ended answer judge（同上）           是（LLM judge）
 =============================  ============================================  ==================
 
-本模块**不实现任何执行环境**（不写 Docker / 不写工具执行 / 不跑 OpenClaw）——
-那三类 workload 的 judge 统一返回 ``correct=None`` 并在 ``reason`` / ``evidence``
-里给出官方最小可运行路径，供后续有执行环境时接入。
+本模块**不直接实现执行环境**（不写 Docker / 不跑 OpenClaw）——那三类 workload 的判分
+转交 :mod:`execution_agent` 用本机 Python 复刻官方判分逻辑（真执行）。当 materialized
+源数据 / 结构化输出（patch / tool_calls）就绪时得 bool；缺前置条件时统一回落到
+``correct=None``，并在 ``reason`` / ``evidence`` 里给出官方最小可运行路径与本地未执行原因，
+供后续有执行环境时接入。
 
 mtRAG / QMSum 复用 TwinRouterBench 官方 judge：把 ``open_ended_judge_v1`` 提示词 +
 ``judge_open_ended`` 协议原样搬来，用真实 judge 模型 API 判对错。question_bank 的
@@ -56,6 +58,8 @@ from scoring_pipeline import (
     load_run_map,
     normalize_messages,
 )
+
+import execution_agent
 
 # 判错结果落盘路径（默认 ~/.cache/agentrouter/verdicts.jsonl，可被环境变量覆盖）。
 VERDICTS_ENV = "AGENTROUTER_VERDICTS_PATH"
@@ -251,8 +255,13 @@ def judge_record(
     *,
     client: Any | None = None,
     judge_model_id: str = DEFAULT_JUDGE_MODEL_ID,
+    tool_calls: Sequence[Mapping[str, Any]] = (),
 ) -> JudgeVerdict:
-    """按 workload 分派官方 evaluator；判不了的执行型 workload 给最小路径。"""
+    """按 workload 分派官方 evaluator；执行型 workload 先试本地真执行（execution_agent）。
+
+    执行型 workload：有 materialized 源数据 + 结构化输出（patch / tool_calls）时走
+    本地真执行得出 bool；缺前置条件时回落到官方最小可运行路径（``correct=None``）。
+    """
     benchmark = str(record.get("benchmark"))
     if benchmark in _OPEN_ENDED_WORKLOADS:
         if client is None:
@@ -267,6 +276,19 @@ def judge_record(
             method=f"{benchmark}_unknown",
             reason=f"未知 workload：{benchmark!r}",
         )
+
+    # 先试本地真执行（execution_agent 复刻官方判分逻辑，无 Docker/OpenClaw）。
+    local = execution_agent.judge_execution(
+        benchmark, record=record, raw_output=raw_output, tool_calls=tool_calls
+    )
+    if local.correct is not None:
+        return JudgeVerdict(
+            correct=local.correct,
+            method=local.method,
+            reason=local.reason,
+            evidence=dict(local.evidence),
+        )
+    # 跑不动：保留官方最小路径，附上本地未执行的原因（不冒充判出来了）。
     return JudgeVerdict(
         correct=None,
         method=spec["method"],
@@ -274,6 +296,7 @@ def judge_record(
         evidence={
             "official": spec["official"],
             "minimal_path": spec["minimal_path"],
+            "local_attempt": local.reason,
         },
     )
 
@@ -433,6 +456,7 @@ def evaluate_runs(
                         run.get("raw_output") or "",
                         client=client,
                         judge_model_id=judge_model_id,
+                        tool_calls=run.get("tool_calls") or (),
                     )
 
             line = _verdict_line(prefix_id, model_id, benchmark, verdict)
