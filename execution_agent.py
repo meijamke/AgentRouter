@@ -317,7 +317,10 @@ class SwebenchLocalEvaluator:
         evidence: dict[str, Any],
     ) -> None:
         repo_url = instance.repo
-        if not re.fullmatch(r"[\w.-]+/[\w.-]+", instance.repo) and not Path(instance.repo).exists():
+        if re.fullmatch(r"[\w.-]+/[\w.-]+", instance.repo):
+            # SWE-bench 的 repo 是 owner/name（如 django/django），git clone 需要补全 URL。
+            repo_url = f"https://github.com/{instance.repo}"
+        elif not Path(instance.repo).exists():
             raise ExecutionError(f"repo 既不是 owner/name 也不是本地路径：{instance.repo!r}")
 
         result = _run_cmd(
