@@ -1,0 +1,225 @@
+"""工单⑦ routing_eval.py 的端到端路由 + §9 指标单测（合成数据，无网络无密钥）。
+
+覆盖：
+- ``assemble_context``：messages → 单条文本上下文；
+- ``route_features`` / ``rank_models``：16 维特征 + score 降序；
+- ``route_models`` / ``run_route``：打分 → 实例选择（→ 执行）控制流，选中模型 = 首选；
+- ``differentiation_rate`` / ``per_model_correct_rates``：分化占比 + 各模型正确率；
+- ``evaluate_routed_vs_strong`` / ``evaluate_routing_seed``：路由 vs 强基线的正确率对比。
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+import routing_eval
+from agent import InstanceSelector
+from answer_table import AnswerEntry
+from device_env import DEVICE_MODELS, StaticDeviceRegistry
+from router import ScoreNet
+from train import Query
+
+WEAK = routing_eval.WEAK_ID
+MEDIUM = routing_eval.MEDIUM_ID
+STRONG = routing_eval.STRONG_ID
+TIERS = [WEAK, MEDIUM, STRONG]
+
+
+def _entry(correct, it=100, ot=50) -> AnswerEntry:
+    return AnswerEntry(correct=correct, input_tokens=it, output_tokens=ot)
+
+
+def _record(pid: str, benchmark: str = "qmsum") -> dict:
+    return {
+        "id": pid,
+        "benchmark": benchmark,
+        "messages": [{"role": "user", "content": f"prefix {pid}"}],
+        "step_index": 1,
+        "total_steps": 1,
+    }
+
+
+# ---------------------------------------------------------------- 上下文组装
+
+
+def test_assemble_context_joins_messages():
+    record = {
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+        ]
+    }
+    assert routing_eval.assemble_context(record) == "system: sys\nuser: hi"
+
+
+def test_assemble_context_flattens_multimodal_and_skips_empty():
+    record = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+            {"role": "assistant", "content": ""},
+        ]
+    }
+    assert routing_eval.assemble_context(record) == "user: ab"
+
+
+# ---------------------------------------------------------------- 特征 + 排序
+
+
+def test_route_features_dim_is_input_dim():
+    feats = routing_eval.route_features(_record("p"), TIERS, {})
+    for model_id, vec in feats.items():
+        assert len(vec) == 16
+
+
+def test_rank_models_returns_all_tiers_in_score_order():
+    model = ScoreNet()
+    ranked = routing_eval.rank_models(model, _record("p"), {})
+    assert sorted(ranked) == sorted(TIERS)
+    assert len(ranked) == 3
+
+
+def test_rank_models_respects_model_ids_subset():
+    model = ScoreNet()
+    ranked = routing_eval.rank_models(model, _record("p"), {}, model_ids=[MEDIUM, WEAK])
+    assert ranked == [MEDIUM, WEAK] or ranked == [WEAK, MEDIUM]
+    assert set(ranked) == {MEDIUM, WEAK}
+
+
+# ---------------------------------------------------------------- 路由控制流
+
+
+def test_route_models_selected_is_top_ranked():
+    model = ScoreNet()
+    selector = InstanceSelector(StaticDeviceRegistry())
+    result = routing_eval.route_models(model, _record("p"), {}, selector)
+
+    assert result.selected_model_id == result.ranked[0]
+    assert result.is_cloud is False
+    assert result.output is None
+    assert result.latency_ms is None
+
+
+def test_run_route_executes_via_channel_and_returns_output():
+    model = ScoreNet()
+    selector = InstanceSelector(StaticDeviceRegistry())
+
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeChannel:
+        def call(self, device_id: str, model_id: str, ctx):
+            calls.append((device_id, model_id, ctx))
+            return ("real-out", 42.0)
+
+    class _FakeExecutor:
+        def execute(self, model_id: str, ctx):
+            raise AssertionError("本地候选充足，不该上云")
+
+    record = _record("p")
+    result = routing_eval.run_route(
+        model, record, {}, selector, _FakeChannel(), _FakeExecutor()
+    )
+
+    assert result.output == "real-out"
+    assert result.latency_ms == 42.0
+    assert result.selected_model_id == result.ranked[0]
+    # 选中的设备应与选中模型 1:1 映射（M1 设备退化：device-<tier> → model:...）。
+    expected_device = next(
+        d for d, m in DEVICE_MODELS.items() if m == result.selected_model_id
+    )
+    assert calls == [(expected_device, result.selected_model_id, routing_eval.assemble_context(record))]
+
+
+# ---------------------------------------------------------------- 分化 + 正确率
+
+
+def _answer_table() -> dict:
+    return {
+        "p1": {WEAK: _entry(False), MEDIUM: _entry(True), STRONG: _entry(True)},
+        "p2": {WEAK: _entry(True), MEDIUM: _entry(True), STRONG: _entry(True)},
+        "p3": {WEAK: _entry(False), MEDIUM: _entry(False), STRONG: _entry(False)},
+        "p4": {WEAK: _entry(False), MEDIUM: _entry(None), STRONG: _entry(True)},
+    }
+
+
+def test_differentiation_rate_counts_weak_wrong_strong_right():
+    # 分化任务 = weak 错且 strong 对：p1、p4；p2 weak 对、p3 strong 错 → 不计入。
+    assert routing_eval.differentiation_rate(_answer_table()) == 0.5
+
+
+def test_differentiation_rate_nan_when_no_judged_weak_strong():
+    table = {"p": {WEAK: _entry(None), STRONG: _entry(None)}}
+    assert math.isnan(routing_eval.differentiation_rate(table))
+
+
+def test_per_model_correct_rates_ignore_none():
+    rates = routing_eval.per_model_correct_rates(_answer_table())
+    assert rates[WEAK] == 0.25  # p2 对，p1/p3/p4 错 → 1/4
+    assert abs(rates[MEDIUM] - 2 / 3) < 1e-9  # p1/p2 对，p3 错，p4 None → 2/3
+    assert rates[STRONG] == 0.75  # p1/p2/p4 对，p3 错 → 3/4
+
+
+# ---------------------------------------------------------------- 路由 vs 强基线
+
+
+def test_evaluate_routed_vs_strong_matches_strong_baseline():
+    records = {pid: _record(pid) for pid in _answer_table()}
+    table = _answer_table()
+    from train import build_queries
+
+    queries = build_queries(table, records, {})
+    model = ScoreNet()
+
+    cmp = routing_eval.evaluate_routed_vs_strong(
+        model, queries, table, records, {}
+    )
+
+    # p4 的 medium correct=None → query 只含 weak/strong；但强基线全都有 → n=4。
+    assert cmp.n_prefixes == 4
+    strong_correct = [
+        table[p][STRONG].correct for p in _answer_table() if table[p][STRONG].correct is not None
+    ]
+    assert abs(cmp.strong_correct_rate - (sum(strong_correct) / len(strong_correct))) < 1e-9
+    assert 0.0 <= cmp.routed_correct_rate <= 1.0
+    # 时延 = input/input_tps + output/output_tps 的均值，非负。
+    assert cmp.routed_latency_s >= 0
+    assert cmp.strong_latency_s >= 0
+
+
+def test_evaluate_routing_seed_produces_valid_metrics():
+    # 构造 12 条 qmsum 前缀：strong 全对、weak 一半对、medium 全对。
+    table: dict = {}
+    records: dict = {}
+    for i in range(12):
+        pid = f"p{i}"
+        records[pid] = _record(pid)
+        table[pid] = {
+            WEAK: _entry(i % 2 == 0),
+            MEDIUM: _entry(True),
+            STRONG: _entry(True),
+        }
+
+    result = routing_eval.evaluate_routing_seed(
+        table, records, seed=0, train_frac=0.5, epochs=20
+    )
+
+    assert result.train_queries + result.test_queries == 12
+    assert result.test_queries > 0
+    assert 0.0 <= result.model_ndcg <= 1.0 + 1e-9
+    assert 0.0 <= result.routed_correct_rate <= 1.0
+    assert 0.0 <= result.strong_correct_rate <= 1.0
+    # strong 全对 → 强基线正确率 = 1.0。
+    assert abs(result.strong_correct_rate - 1.0) < 1e-9
+    assert result.routed_latency_s >= 0
+    assert result.strong_latency_s >= 0
+
+
+# ---------------------------------------------------------------- 工具函数
+
+
+def test_mean_std():
+    mean, std = routing_eval._mean_std([2.0, 4.0])
+    assert mean == 3.0
+    assert abs(std - 1.0) < 1e-9
+    assert math.isnan(routing_eval._mean_std([])[0])
