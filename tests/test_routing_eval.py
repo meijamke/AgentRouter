@@ -215,6 +215,27 @@ def test_evaluate_routing_seed_produces_valid_metrics():
     assert result.strong_latency_s >= 0
 
 
+# ---------------------------------------------------------------- 单档基线
+
+
+def test_evaluate_tier_baseline_ignores_none():
+    table = _answer_table()
+    base = routing_eval.evaluate_tier_baseline(MEDIUM, list(table.keys()), table)
+    # p4 的 medium correct=None 跳过；p1/p2 对、p3 错 → 2/3。
+    assert base.n_prefixes == 3
+    assert abs(base.correct_rate - 2 / 3) < 1e-9
+    assert base.latency_s >= 0
+    assert base.model_id == MEDIUM
+
+
+def test_evaluate_tier_baseline_nan_when_no_judged():
+    table = {"p": {WEAK: _entry(None), MEDIUM: _entry(None), STRONG: _entry(None)}}
+    base = routing_eval.evaluate_tier_baseline(STRONG, ["p"], table)
+    assert base.n_prefixes == 0
+    assert math.isnan(base.correct_rate)
+    assert math.isnan(base.latency_s)
+
+
 # ---------------------------------------------------------------- 工具函数
 
 

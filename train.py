@@ -48,9 +48,10 @@ from scoring_pipeline import default_runs_path, load_run_map
 # 小矩阵（几百行 × 16 维）的 CPU 前向/反向用单线程更快：多线程同步开销远大于并行收益。
 torch.set_num_threads(1)
 
-# ---- 价值权重（§7 的 w_q / w_d，手工先验；§226 已注明残留，M2 用 λ 条件化缓解）
+# ---- 价值权重（§7 的 w_q / w_d，手工先验；默认 1.0/1.0，CLI --w-q/--w-d 可覆盖；
+#      §226 已注明残留，M2 用 λ 条件化缓解；w_d 的帕累托扫描见 probe_wd.py）
 W_Q = 1.0  # 质量权重（correct ∈ {0,1}）
-W_D = 0.5  # 时延惩罚权重（组内 min-max 归一化后 ∈ [0,1]）
+W_D = 1.0  # 时延惩罚权重（组内 min-max 归一化后 ∈ [0,1]）
 
 STRONG_ID = config.MODEL_TIERS["strong"].id
 
