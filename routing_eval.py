@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
 import torch
@@ -102,6 +102,29 @@ def route_features(
     return features
 
 
+def score_models(
+    model: ScoreNet,
+    record: Mapping[str, object],
+    skill_profile: Mapping[str, Mapping[str, float]],
+    model_ids: Sequence[str] | None = None,
+    prev_correct: bool | None = None,
+) -> tuple[list[str], dict[str, float]]:
+    """score 打分：返回 ``(score 降序画像 id, {画像 id: score})``。
+
+    :func:`rank_models` 只取排序；这里额外返回每档 score，供 M2 轨迹采集点记录
+    「打分」步骤（router 输出，不含设备）。
+    """
+    ids = list(model_ids) if model_ids is not None else list(TIER_MODEL_IDS)
+    features = route_features(record, ids, skill_profile, prev_correct=prev_correct)
+    x = torch.tensor([features[m] for m in ids], dtype=torch.float32)
+    model.eval()
+    with torch.no_grad():
+        scores = model(x)
+    scores_by_id = {ids[i]: float(scores[i].item()) for i in range(len(ids))}
+    order = sorted(range(len(ids)), key=lambda i: -scores[i].item())
+    return [ids[i] for i in order], scores_by_id
+
+
 def rank_models(
     model: ScoreNet,
     record: Mapping[str, object],
@@ -110,14 +133,7 @@ def rank_models(
     prev_correct: bool | None = None,
 ) -> list[str]:
     """score 降序 → 画像 id 排序（router 输出，不含设备）。"""
-    ids = list(model_ids) if model_ids is not None else list(TIER_MODEL_IDS)
-    features = route_features(record, ids, skill_profile, prev_correct=prev_correct)
-    x = torch.tensor([features[m] for m in ids], dtype=torch.float32)
-    model.eval()
-    with torch.no_grad():
-        scores = model(x)
-    order = sorted(range(len(ids)), key=lambda i: -scores[i].item())
-    return [ids[i] for i in order]
+    return score_models(model, record, skill_profile, model_ids, prev_correct)[0]
 
 
 # ---------------------------------------------------------------- 路由结果
@@ -133,6 +149,7 @@ class RoutingResult:
     is_cloud: bool
     output: str | None = None  # 执行输出（离线评估为 None）
     latency_ms: float | None = None
+    scores: Mapping[str, float] = field(default_factory=dict)  # 每档 score（打分步骤）
 
 
 def route_models(
@@ -149,7 +166,9 @@ def route_models(
     per-step 离线评估走这条：选中的模型 correct 用 ④b verdicts 查，不重跑 API。
     ``model_ids`` 缺省为三档画像；离线评估可传评测集有 verdict 的候选子集。
     """
-    ranked = rank_models(model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids)
+    ranked, scores = score_models(
+        model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids
+    )
     selection: Selection = selector.select(ranked, assemble_context(record))
     return RoutingResult(
         prefix_id=record_id(record),
@@ -157,6 +176,7 @@ def route_models(
         selected_model_id=selection.model_id,
         selected_device_id=selection.device_id,
         is_cloud=selection.is_cloud,
+        scores=scores,
     )
 
 
@@ -176,7 +196,9 @@ def run_route(
     先 ``selector.select`` 记录选中的模型/设备，再交给 :class:`agent.Agent` 真执行
     （M1 设备退化为同一批云模型，``cloud`` 选择结果仍会由 agent 上云补首发问询）。
     """
-    ranked = rank_models(model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids)
+    ranked, scores = score_models(
+        model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids
+    )
     ctx = assemble_context(record)
     selection: Selection = selector.select(ranked, ctx)
     output, latency = Agent(selector, channel, executor).run(ranked, ctx)
@@ -188,6 +210,7 @@ def run_route(
         is_cloud=selection.is_cloud,
         output=output,
         latency_ms=latency,
+        scores=scores,
     )
 
 
