@@ -303,6 +303,48 @@ def evaluate_routed_vs_strong(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class TierBaseline:
+    """单档「全用某模型」的离线基线：正确率 + 处理时延估算均值。"""
+
+    model_id: str
+    correct_rate: float
+    latency_s: float
+    n_prefixes: int
+
+
+def evaluate_tier_baseline(
+    model_id: str,
+    prefix_ids: Sequence[str],
+    answer_table: AnswerTable,
+) -> TierBaseline:
+    """固定用 ``model_id`` 一档跑全部 ``prefix_ids`` 的正确率 + 处理时延（离线）。
+
+    只统计该档 ``correct`` 非 None 的 prefix；时延用 :func:`train.compute_delay` 估算
+    （与路由口径一致），**不碰 API**。供 w_d 扫描（:mod:`probe_wd`）对照 medium/strong
+    单档基线使用。
+    """
+    profile = config.MODEL_PROFILES[model_id]
+    corrects: list[bool] = []
+    lats: list[float] = []
+    for pid in prefix_ids:
+        entry = answer_table.get(pid, {}).get(model_id)
+        if entry is None or entry.correct is None:
+            continue
+        corrects.append(bool(entry.correct))
+        lats.append(train.compute_delay(entry, profile))
+
+    def _mean(xs: Sequence[float]) -> float:
+        return sum(xs) / len(xs) if xs else float("nan")
+
+    return TierBaseline(
+        model_id=model_id,
+        correct_rate=_mean([1.0 if c else 0.0 for c in corrects]),
+        latency_s=_mean(lats),
+        n_prefixes=len(corrects),
+    )
+
+
 # ---------------------------------------------------------------- 单种子评测
 
 @dataclass(frozen=True, slots=True)
