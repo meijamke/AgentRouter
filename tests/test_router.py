@@ -8,19 +8,24 @@ from config import MODEL_TIERS
 from router import (
     CONTEXT_DIM,
     INPUT_DIM,
+    LAMBDA_DIM,
     PROFILE_DIM,
     ScoreNet,
+    adjust_lambda,
+    clamp_lambda,
     count_parameters,
     profile_features,
+    with_lambda,
 )
 
 
 def test_input_dims_and_param_budget():
     assert CONTEXT_DIM == 8
     assert PROFILE_DIM == 8
-    assert INPUT_DIM == 16
+    assert LAMBDA_DIM == 1
+    assert INPUT_DIM == 17  # context(8) + profile(8) + λ(1)
     model = ScoreNet()
-    # 16→128→128→1：约 1.9 万参数（设计口径）。
+    # 17→128→128→1：约 1.9 万参数（设计口径）。
     assert 18_000 <= count_parameters(model) <= 20_000
 
 
@@ -52,6 +57,35 @@ def test_profile_features_dim_and_range():
 def test_profile_features_missing_skill_defaults_zero():
     feats = profile_features(MODEL_TIERS["strong"], {})
     assert feats[3:8] == [0.0, 0.0, 0.0, 0.0, 0.0]
+
+
+# ---------------------------------------------------------------- λ 旋钮
+
+def test_clamp_lambda_within_bounds():
+    assert clamp_lambda(1.0) == 1.0
+    assert clamp_lambda(0.25) == 0.25
+    assert clamp_lambda(4.0) == 4.0
+    assert clamp_lambda(0.0) == 0.25
+    assert clamp_lambda(100.0) == 4.0
+
+
+def test_adjust_lambda_steps_and_clamps():
+    assert adjust_lambda(1.0, "faster") == 2.0
+    assert adjust_lambda(1.0, "accurate") == 0.5
+    assert adjust_lambda(3.0, "faster") == 4.0  # 上限夹紧
+    assert adjust_lambda(0.3, "accurate") == 0.25  # 下限夹紧
+    assert adjust_lambda(1.5, "none") == 1.5
+    assert adjust_lambda(1.5, None) == 1.5
+    assert adjust_lambda(1.5, "  FASTER ") == 3.0  # 容忍大小写空白（1.5×2=3）
+    assert adjust_lambda(1.5, "sideways") == 1.5  # 未知偏好不变
+
+
+def test_with_lambda_appends_clamped_lambda():
+    vec = with_lambda([0.1] * 16, 2.0)
+    assert len(vec) == INPUT_DIM
+    assert vec[:-1] == [0.1] * 16
+    assert vec[-1] == 2.0
+    assert with_lambda([0.1] * 16, 999.0)[-1] == 4.0  # λ 夹紧后拼入
 
 
 def test_deterministic_scores_after_manual_seed():

@@ -43,7 +43,7 @@ from answer_table import AnswerTable
 from context_encoder import ContextFeatures
 from device_env import CloudModelExecutor, CloudRemoteChannel, StaticDeviceRegistry
 from interfaces import ModelExecutor, RemoteChannel
-from router import ScoreNet
+from router import LAMBDA_DEFAULT, ScoreNet
 from scoring_pipeline import normalize_messages
 
 # 路由候选 = 三档模型画像（weak / medium / strong），与 train 的 GT 一致。
@@ -86,10 +86,12 @@ def route_features(
     model_ids: Sequence[str],
     skill_profile: Mapping[str, Mapping[str, float]],
     prev_correct: bool | None = None,
+    lam: float = LAMBDA_DEFAULT,
 ) -> dict[str, list[float]]:
-    """一条 prefix 上每个候选模型的 16 维特征 = 上下文特征(8) + 画像特征(8)。
+    """一条 prefix 上每个候选模型的 17 维特征 = 上下文特征(8) + 画像特征(8) + λ(1)。
 
-    只用 router-visible 上下文与模型画像，不读 answer_table.correct（不泄漏标签）。
+    只用 router-visible 上下文与模型画像，不读 answer_table.correct（不泄漏标签）；
+    ``lam`` 是 λ 延迟惩罚系数（§2.4，默认 1），作为 score 网络第 17 维输入。
     """
     ctx: ContextFeatures = context_encoder.encode(record, prev_correct=prev_correct)
     base = ctx.to_vector()
@@ -98,7 +100,7 @@ def route_features(
         profile = router.profile_features(
             config.MODEL_PROFILES[model_id], skill_profile.get(model_id, {})
         )
-        features[model_id] = base + profile
+        features[model_id] = base + profile + [lam]
     return features
 
 
@@ -108,14 +110,15 @@ def score_models(
     skill_profile: Mapping[str, Mapping[str, float]],
     model_ids: Sequence[str] | None = None,
     prev_correct: bool | None = None,
+    lam: float = LAMBDA_DEFAULT,
 ) -> tuple[list[str], dict[str, float]]:
     """score 打分：返回 ``(score 降序画像 id, {画像 id: score})``。
 
     :func:`rank_models` 只取排序；这里额外返回每档 score，供 M2 轨迹采集点记录
-    「打分」步骤（router 输出，不含设备）。
+    「打分」步骤（router 输出，不含设备）。``lam`` 作为 score 网络第 17 维输入。
     """
     ids = list(model_ids) if model_ids is not None else list(TIER_MODEL_IDS)
-    features = route_features(record, ids, skill_profile, prev_correct=prev_correct)
+    features = route_features(record, ids, skill_profile, prev_correct=prev_correct, lam=lam)
     x = torch.tensor([features[m] for m in ids], dtype=torch.float32)
     model.eval()
     with torch.no_grad():
@@ -131,9 +134,10 @@ def rank_models(
     skill_profile: Mapping[str, Mapping[str, float]],
     model_ids: Sequence[str] | None = None,
     prev_correct: bool | None = None,
+    lam: float = LAMBDA_DEFAULT,
 ) -> list[str]:
     """score 降序 → 画像 id 排序（router 输出，不含设备）。"""
-    return score_models(model, record, skill_profile, model_ids, prev_correct)[0]
+    return score_models(model, record, skill_profile, model_ids, prev_correct, lam)[0]
 
 
 # ---------------------------------------------------------------- 路由结果
@@ -160,6 +164,7 @@ def route_models(
     prev_correct: bool | None = None,
     *,
     model_ids: Sequence[str] | None = None,
+    lam: float = LAMBDA_DEFAULT,
 ) -> RoutingResult:
     """打分 → 实例选择（**不执行**，不碰 API），记录「选中的模型」。
 
@@ -167,7 +172,7 @@ def route_models(
     ``model_ids`` 缺省为三档画像；离线评估可传评测集有 verdict 的候选子集。
     """
     ranked, scores = score_models(
-        model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids
+        model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids, lam=lam
     )
     selection: Selection = selector.select(ranked, assemble_context(record))
     return RoutingResult(
@@ -190,6 +195,7 @@ def run_route(
     prev_correct: bool | None = None,
     *,
     model_ids: Sequence[str] | None = None,
+    lam: float = LAMBDA_DEFAULT,
 ) -> RoutingResult:
     """端到端：打分 → 实例选择 → 执行（真实云 API）。
 
@@ -197,7 +203,7 @@ def run_route(
     （M1 设备退化为同一批云模型，``cloud`` 选择结果仍会由 agent 上云补首发问询）。
     """
     ranked, scores = score_models(
-        model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids
+        model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids, lam=lam
     )
     ctx = assemble_context(record)
     selection: Selection = selector.select(ranked, ctx)

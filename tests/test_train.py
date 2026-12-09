@@ -68,6 +68,18 @@ def test_compute_group_values_all_equal_delay_no_norm():
     assert v[MED] == 0.0
 
 
+def test_compute_group_values_lambda_scales_delay_penalty():
+    # λ 越大，时延惩罚越重（λ=2 让慢模型的 V 更低），软正确率可为 float。
+    corrects = {WEAK: 1.0, MED: 1.0}  # 软正确率都是 1.0
+    delays = {WEAK: 10.0, MED: 50.0}  # MED 最慢 → norm=1
+    v1 = compute_group_values(corrects, delays, w_q=1.0, w_d=0.5, lam=1.0)
+    v2 = compute_group_values(corrects, delays, w_q=1.0, w_d=0.5, lam=2.0)
+    assert v1[MED] == 0.5  # 1 - 1.0*0.5*1
+    assert v2[MED] == 0.0  # 1 - 2.0*0.5*1
+    assert v1[WEAK] == 1.0
+    assert v2[WEAK] == 1.0
+
+
 # ---------------------------------------------------------------- ranking loss
 
 
@@ -194,8 +206,8 @@ def test_quality_and_speed_only_orders():
 def test_query_dataclass_shape():
     q = Query(
         prefix_id="p", benchmark="qmsum", model_ids=[WEAK, MED],
-        features={WEAK: [0.0] * 16, MED: [0.0] * 16},
+        features={WEAK: [0.0] * 17, MED: [0.0] * 17},
         delays={WEAK: 1.0, MED: 2.0}, values={WEAK: 1.0, MED: 0.0},
     )
     assert q.model_ids == [WEAK, MED]
-    assert len(q.features[WEAK]) == 16
+    assert len(q.features[WEAK]) == 17

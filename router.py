@@ -1,7 +1,8 @@
 """score 网络（docs/M1-详细设计.md §4）：轻量 MLP，监督排序训练（工单⑤）。
 
-- 输入 16 维 = 结构化上下文特征（:mod:`context_encoder`，8 维）+ 模型画像特征（8 维）；
-- 隐藏 128-128，输出 1 维；参数量 ≈1.9 万（``16*128 + 128*128 + 128`` 权重 + 偏置）；
+- 输入 17 维 = 结构化上下文特征（:mod:`context_encoder`，8 维）+ 模型画像特征（8 维）
+  + λ（延迟惩罚系数，1 维，见 M2-详细设计 §2.4）；
+- 隐藏 128-128，输出 1 维；参数量 ≈1.9 万（``17*128 + 128*128 + 128`` 权重 + 偏置）；
 - 前向在 CPU 上 ≈ 亚毫秒（见 :mod:`train` 的推理延迟验收）。
 
 模型画像特征（8 维）：
@@ -9,12 +10,15 @@
   2. ``output_tps`` 归一化（÷100）
   3. ``param_b`` 对数归一化（仅内存预估，不作速度代理）
   4-8. 5 个 per-skill 能力分（:mod:`skill_eval`，缺观测 0.0）
+
+λ（1 维，最后一位）：延迟惩罚系数，默认 1，换偏好免重训（faster→λ×2、accurate→λ÷2，
+限 ``[LAMBDA_MIN, LAMBDA_MAX]``），见 :func:`adjust_lambda` / :func:`clamp_lambda`。
 """
 
 from __future__ import annotations
 
 import math
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from torch import nn
 
@@ -23,9 +27,15 @@ from skill_eval import SKILLS
 
 CONTEXT_DIM = 8  # 与 context_encoder.FEATURE_DIM 一致
 PROFILE_DIM = 8
-INPUT_DIM = CONTEXT_DIM + PROFILE_DIM  # 16
+LAMBDA_DIM = 1  # λ 延迟惩罚系数（M2-详细设计 §2.4）
+INPUT_DIM = CONTEXT_DIM + PROFILE_DIM + LAMBDA_DIM  # 17
 
 HIDDEN = 128  # 隐藏层宽度（128-128）
+
+# λ 旋钮（延迟惩罚系数）的默认值与步进上下限（§2.4：限 [0.25, 4]）。
+LAMBDA_DEFAULT = 1.0
+LAMBDA_MIN = 0.25
+LAMBDA_MAX = 4.0
 
 # 画像特征归一化参考。
 _TPS_REF = 1000.0  # token/s ÷1000 → [0,1]（当前实测 input_tps 约 467~550）
@@ -41,6 +51,30 @@ def profile_features(profile: ModelProfile, skills: Mapping[str, float]) -> list
         math.log10(param_b + 1.0) / math.log10(_PARAM_REF + 1.0),
         *(float(skills.get(s, 0.0)) for s in SKILLS),
     ]
+
+
+def clamp_lambda(lam: float) -> float:
+    """λ 延迟惩罚系数夹到 ``[LAMBDA_MIN, LAMBDA_MAX]``（§2.4 防抖动边界）。"""
+    return min(LAMBDA_MAX, max(LAMBDA_MIN, float(lam)))
+
+
+def adjust_lambda(lam: float, preference: str | None) -> float:
+    """把用户偏好归一化成 λ 步进（§2.4：faster→λ×2、accurate→λ÷2、none→不变）。
+
+    ``preference`` 不区分大小写、容忍首尾空白；未知 / 空 / ``None`` 一律不变（不猜）。
+    """
+    pref = (preference or "").strip().lower()
+    value = float(lam)
+    if pref == "faster":
+        return clamp_lambda(value * 2.0)
+    if pref == "accurate":
+        return clamp_lambda(value / 2.0)
+    return clamp_lambda(value)
+
+
+def with_lambda(features: Sequence[float], lam: float) -> list[float]:
+    """把 ``context(8)+profile(8)`` 特征拼接上 λ 得到 17 维 score 网络输入。"""
+    return [float(v) for v in features] + [clamp_lambda(lam)]
 
 
 class ScoreNet(nn.Module):

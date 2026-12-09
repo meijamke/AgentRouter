@@ -5,7 +5,7 @@
 - 匿名输入：BehaviorObservation 只含可观测行为，不含模型名/厂商/参数量/静态 tps；
 - 少样本接入路径：8 条观测 → 合法 cap_embed，且支持变长 K；
 - 归一化延迟：组内 min-max → [0,1]，退化情形 → 0；
-- 接口兼容：画像特征维 == router.PROFILE_DIM，context(8)+profile(8)==router.INPUT_DIM，
+- 接口兼容：画像特征维 == router.PROFILE_DIM，context(8)+profile(8)+λ(1)==router.INPUT_DIM，
   可直接喂 router.ScoreNet；
 - 真实观测构造：build_observations 从 answer_table（correct + latency_ms）+ 记录取题目向量，
   correct=None 跳过。
@@ -162,13 +162,13 @@ def test_profile_features_dimension_matches_router():
 
 
 def test_profile_feeds_score_net_input_dim():
-    # context(8) + profile(8) == router.INPUT_DIM(16)，score 网络可直接消费（接口兼容）。
-    assert context_encoder.FEATURE_DIM + routefm.PROFILE_DIM == router.INPUT_DIM
+    # context(8) + profile(8) + λ(1) == router.INPUT_DIM(17)，score 网络可直接消费（接口兼容）。
+    assert context_encoder.FEATURE_DIM + routefm.PROFILE_DIM + router.LAMBDA_DIM == router.INPUT_DIM
     ctx = context_encoder.encode(
         {"benchmark": "qmsum", "messages": [{"role": "user", "content": "hi"}]}
     ).to_vector()
     profile = RouteFMProfile().profile_features(_obs_set(8))
-    x = torch.tensor([ctx + profile], dtype=torch.float32)
+    x = torch.tensor([ctx + profile + [router.LAMBDA_DEFAULT]], dtype=torch.float32)
     net = router.ScoreNet()
     net.eval()
     with torch.no_grad():

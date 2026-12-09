@@ -2,7 +2,7 @@
 
 覆盖：
 - ``assemble_context``：messages → 单条文本上下文；
-- ``route_features`` / ``rank_models``：16 维特征 + score 降序；
+- ``route_features`` / ``rank_models``：17 维特征（含 λ）+ score 降序；
 - ``route_models`` / ``run_route``：打分 → 实例选择（→ 执行）控制流，选中模型 = 首选；
 - ``differentiation_rate`` / ``per_model_correct_rates``：分化占比 + 各模型正确率；
 - ``evaluate_routed_vs_strong`` / ``evaluate_routing_seed``：路由 vs 强基线的正确率对比。
@@ -18,7 +18,7 @@ import routing_eval
 from agent import InstanceSelector
 from answer_table import AnswerEntry
 from device_env import DEVICE_MODELS, StaticDeviceRegistry
-from router import ScoreNet
+from router import INPUT_DIM, ScoreNet
 from train import Query
 
 WEAK = routing_eval.WEAK_ID
@@ -70,7 +70,8 @@ def test_assemble_context_flattens_multimodal_and_skips_empty():
 def test_route_features_dim_is_input_dim():
     feats = routing_eval.route_features(_record("p"), TIERS, {})
     for model_id, vec in feats.items():
-        assert len(vec) == 16
+        assert len(vec) == INPUT_DIM  # context(8) + profile(8) + λ(1) = 17
+        assert vec[-1] == 1.0  # 默认 λ=1
 
 
 def test_rank_models_returns_all_tiers_in_score_order():
