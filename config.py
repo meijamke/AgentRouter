@@ -21,7 +21,7 @@ ENDPOINTS: Mapping[str, str] = {
     "original": "https://113.46.219.251/v1",
 }
 
-# 三档模型画像（统一 SiliconFlow；速度 tps 为占位，21:00 重测后回填）。
+# 三档模型画像（统一 SiliconFlow；速度 tps 为实测值，见各档 input_tps/output_tps）。
 _WEAK = ModelProfile(
     id="model:qwen2.5-7b:v1",
     tier="weak",

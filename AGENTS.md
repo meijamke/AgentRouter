@@ -1,6 +1,6 @@
 # AGENTS.md — AgentRouter M1 开发约定
 
-> 本文件是 agent worker 每次动手前必读的工作守则。权威设计见 `docs/四设备模型路由·基于直接RL的架构方案.md` 和 `docs/M1-详细设计.md`；冲突时以设计文档为准。
+> 本文件是 agent worker 每次动手前必读的工作守则。权威设计见 `docs/架构方案.md` 和 `docs/M1-详细设计.md`；冲突时以设计文档为准。
 
 ## 1. 语言与环境
 
