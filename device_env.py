@@ -92,10 +92,14 @@ class StaticDeviceRegistry:
 
     每台设备在线、部署一个模型画像（``deployed_models`` 只含对应 id）、模型空闲。
     每次 ``query()`` 返回一份新的 ``list``（设备本身不可变，但列表调用方可改，
-    不共享可变引用）。
+    不共享可变引用）。M1 无真机，``discover()`` 与 ``query()`` 同义（静态表）。
     """
 
     def query(self) -> list[DeviceState]:
+        return list(_STATIC_DEVICES)
+
+    def discover(self) -> list[DeviceState]:
+        # M1 静态表：无真机发现，直接返回同一批设备（满足扩展后的 DeviceRegistry 契约）。
         return list(_STATIC_DEVICES)
 
 

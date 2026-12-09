@@ -33,6 +33,14 @@ class DeviceRegistry(Protocol):
         """返回当前所有设备的实时状态。"""
         ...
 
+    def discover(self) -> list[DeviceState]:
+        """发现邻居设备，返回当前可发现的设备状态（M3-② 星闪扫描）。
+
+        - M1 模拟器：静态表，返回同一批设备；
+        - M3 真机：星闪扫描邻居广播（发现 + 心跳刷新邻居表）。
+        """
+        ...
+
 
 class ModelExecutor(Protocol):
     """执行模型推理。agent 调用。
