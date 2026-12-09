@@ -14,6 +14,13 @@ from interfaces.protocols import (
     ModelExecutor,
     RemoteChannel,
 )
+from interfaces.sparklink import (
+    LINK_RECV_TIMEOUT_MS,
+    LinkId,
+    LinkState,
+    PeerAdvertisement,
+    SparkLinkRadio,
+)
 
 __all__ = [
     "Context",
@@ -23,4 +30,9 @@ __all__ = [
     "DeviceRegistry",
     "ModelExecutor",
     "RemoteChannel",
+    "LinkId",
+    "LinkState",
+    "PeerAdvertisement",
+    "SparkLinkRadio",
+    "LINK_RECV_TIMEOUT_MS",
 ]

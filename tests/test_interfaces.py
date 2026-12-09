@@ -19,7 +19,9 @@ from interfaces import (
     InferenceResult,
     ModelExecutor,
     NetworkInfo,
+    PeerAdvertisement,
     RemoteChannel,
+    SparkLinkRadio,
 )
 
 
@@ -93,8 +95,9 @@ def test_three_interfaces_are_protocols():
     assert issubclass(DeviceRegistry, Protocol)
     assert issubclass(ModelExecutor, Protocol)
     assert issubclass(RemoteChannel, Protocol)
-    # 各自定义了一个方法（非空协议）。
+    # 各自定义了方法（非空协议）；M3-② DeviceRegistry 增补 discover()。
     assert callable(DeviceRegistry.query)
+    assert callable(DeviceRegistry.discover)
     assert callable(ModelExecutor.execute)
     assert callable(RemoteChannel.call)
 
@@ -102,6 +105,19 @@ def test_three_interfaces_are_protocols():
 def test_device_registry_query_signature():
     hints = typing.get_type_hints(DeviceRegistry.query)
     assert hints["return"] == list[DeviceState]
+
+
+def test_device_registry_discover_signature():
+    # M3-②：DeviceRegistry 增加「发现邻居设备」。
+    hints = typing.get_type_hints(DeviceRegistry.discover)
+    assert hints["return"] == list[DeviceState]
+
+
+def test_sparklink_radio_is_protocol_with_three_primitives():
+    # M3-② 星闪硬件抽象是 Protocol，暴露 发现/认证/直连 三原语。
+    assert issubclass(SparkLinkRadio, Protocol)
+    for name in ("advertise", "scan", "authenticate", "open_link", "send", "recv", "close", "state"):
+        assert callable(getattr(SparkLinkRadio, name)), name
 
 
 def test_model_executor_execute_signature():
