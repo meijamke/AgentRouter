@@ -72,6 +72,12 @@ def test_static_registry_query_returns_fresh_list_each_call():
     assert len(second) == 3
 
 
+def test_static_registry_discover_returns_same_static_table():
+    # M3-② DeviceRegistry 增补 discover()；M1 静态表无真机发现，与 query 同义。
+    registry = StaticDeviceRegistry()
+    assert {s.device_id for s in registry.discover()} == set(DEVICE_MODELS)
+
+
 # ---------------------------------------------------------------- ModelExecutor
 
 
