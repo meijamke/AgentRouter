@@ -16,7 +16,8 @@ M1 的 SkillEval 画像是「离线跑 benchmark 得到的静态 per-skill 正�
   交叉注意力（induced set attention，支持变长 K），端到端压成 ``cap_embed``；
 - 输出：``cap_embed``（形状 ``(L, D)``）；:class:`RouteFMProfile` 再把它降维成固定维
   「画像特征」向量（默认 ``PROFILE_DIM=8``），**接口兼容** M1 的 score 网络画像槽
-  （``context(8) + profile(8) = router.INPUT_DIM(16)``），替换 M1 的静态 per-skill 画像。
+  （``context(8) + profile(8)`` 为画像槽，再拼 λ(1) 得 ``router.INPUT_DIM(17)``），
+  替换 M1 的静态 per-skill 画像。
 
 约束与守弱边界（自审里写清）：
 
@@ -264,8 +265,8 @@ class RouteFMProfile(nn.Module):
     """cap_embed 构造 + 画像特征降维，端到端「行为观测 → score 网络画像槽」。
 
     ``profile_features(observations)`` 返回固定 ``PROFILE_DIM`` 维向量，替换 M1 的静态
-    per-skill 画像：``context(8) + profile(8) = router.INPUT_DIM(16)``，score 网络无需改
-    输入维即可消费（接口兼容）。
+    per-skill 画像：``context(8) + profile(8)`` 为画像槽，再拼 λ(1) 得
+    ``router.INPUT_DIM(17)``，score 网络无需改画像槽即可消费（接口兼容）。
     """
 
     def __init__(

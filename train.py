@@ -122,12 +122,18 @@ def compute_delay(entry: AnswerEntry, profile) -> float:
 
 
 def compute_group_values(
-    corrects: Mapping[str, bool],
+    corrects: Mapping[str, bool | float],
     delays: Mapping[str, float],
     w_q: float = W_Q,
     w_d: float = W_D,
+    lam: float = 1.0,
 ) -> dict[str, float]:
-    """一个 prefix（query）内的 V：质量 − 组内 min-max 归一化时延。"""
+    """一个 prefix（query）内的 V：质量 − λ·组内 min-max 归一化时延。
+
+    ``corrects`` 可为 ``bool``（M1 的 0/1 GT）或 ``float``（M2 的替代信号软标签，见
+    :mod:`online_update`）；``lam`` 是 λ 延迟惩罚系数（§2.4，默认 1），放大/缩小
+    时延项惩罚而不重训。
+    """
     lo = min(delays.values())
     hi = max(delays.values())
 
@@ -135,7 +141,7 @@ def compute_group_values(
         return (d - lo) / (hi - lo) if hi > lo else 0.0
 
     return {
-        m: w_q * (1.0 if corrects[m] else 0.0) - w_d * _norm(delays[m])
+        m: w_q * float(corrects[m]) - lam * w_d * _norm(delays[m])
         for m in corrects
     }
 
@@ -149,7 +155,7 @@ class Query:
     prefix_id: str
     benchmark: str
     model_ids: list[str]  # correct 非 None 的候选（顺序稳定）
-    features: dict[str, list[float]]  # model_id → 16 维特征向量
+    features: dict[str, list[float]]  # model_id → 17 维特征向量（context8+profile8+λ1）
     delays: dict[str, float]  # model_id → 处理时延估算（供 speed-only 基线/诊断）
     values: dict[str, float]  # model_id → V（训练 GT / 评测理想排序）
 
@@ -160,6 +166,7 @@ def build_queries(
     skill_profile: Mapping[str, Mapping[str, float]],
     w_q: float = W_Q,
     w_d: float = W_D,
+    lam: float = 1.0,
 ) -> list[Query]:
     """把答案表 → 排序样本列表（只保留 correct 非 None 且候选 ≥ 2 的 prefix）。"""
     step_index = build_step_index(records)
@@ -175,7 +182,7 @@ def build_queries(
         prev = previous_step_entries(record, step_index, answer_table)
         delays = {m: compute_delay(e, config.MODEL_PROFILES[m]) for m, e in valid.items()}
         values = compute_group_values(
-            {m: bool(e.correct) for m, e in valid.items()}, delays, w_q, w_d
+            {m: bool(e.correct) for m, e in valid.items()}, delays, w_q, w_d, lam
         )
 
         features: dict[str, list[float]] = {}
@@ -186,7 +193,7 @@ def build_queries(
             profile = router.profile_features(
                 config.MODEL_PROFILES[m], skill_profile.get(m, {})
             )
-            features[m] = ctx.to_vector() + profile
+            features[m] = ctx.to_vector() + profile + [lam]
 
         queries.append(
             Query(
@@ -226,14 +233,20 @@ def train_score_net(
     epochs: int = 200,
     lr: float = 0.05,
     seed: int = 0,
+    init_state: Mapping[str, torch.Tensor] | None = None,
 ) -> ScoreNet:
     """用 ListNet 监督排序训 score 网络（CPU 即可，秒级）。
 
     所有 query 拼成一个大 batch 做单次前向/反向（避免逐 query 反向的开销）；
     loss 按 query 分组计算后取均值（候选数可不同）。
+
+    ``init_state`` 为旧权重 ``state_dict`` 时从其精调（M2 在线更新：新 vs 旧对照后
+    才下发），缺省随机初始化。
     """
     torch.manual_seed(seed)
     model = ScoreNet()
+    if init_state is not None:
+        model.load_state_dict(init_state)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
     xs: list[torch.Tensor] = []
