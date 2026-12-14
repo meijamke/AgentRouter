@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from config import MODEL_TIERS
+from config import MODEL_TIERS, MODEL_PROFILES, MOA_ID
 from router import (
     CONTEXT_DIM,
     INPUT_DIM,
@@ -57,6 +57,41 @@ def test_profile_features_dim_and_range():
 def test_profile_features_missing_skill_defaults_zero():
     feats = profile_features(MODEL_TIERS["strong"], {})
     assert feats[3:8] == [0.0, 0.0, 0.0, 0.0, 0.0]
+
+
+def test_profile_features_composite_reads_as_ordinary_profile():
+    # 复合画像当普通画像进 score 前向：8 维画像特征，合成速度归一化 + 聚合后能力占位。
+    moa = MODEL_PROFILES[MOA_ID]
+    feats = profile_features(moa, {})
+    assert len(feats) == PROFILE_DIM
+    # 合成速度（慢于 single）归一化后落在 [0,1]。
+    assert 0.0 <= feats[0] <= 1.0
+    assert 0.0 <= feats[1] <= 1.0
+    # param_b=0（虚拟画像，无单设备内存）→ 内存特征 0。
+    assert feats[2] == 0.0
+    # 5 个 skill 分 = 画像自带聚合后能力占位（无实时 skill_profile 时回退 profile.skills）。
+    assert feats[3:8] == [moa.capability[s] for s in ("code", "tool", "retrieval", "summary", "skill")]
+
+
+def test_profile_features_composite_skills_override_static():
+    # 实时 skill_profile 覆盖画像自带的聚合后能力占位（与单模型同口径）。
+    moa = MODEL_PROFILES[MOA_ID]
+    override = {"code": 0.9, "tool": 0.8, "retrieval": 0.7, "summary": 0.6, "skill": 0.5}
+    feats = profile_features(moa, override)
+    assert feats[3:8] == [0.9, 0.8, 0.7, 0.6, 0.5]
+
+
+def test_score_net_forward_on_composite_profile():
+    # 复合画像进排序：ScoreNet 前向能吃复合画像的 8 维特征（17 维输入不变）。
+    moa = MODEL_PROFILES[MOA_ID]
+    ctx = [0.0] * CONTEXT_DIM
+    x = torch.tensor([ctx + profile_features(moa, {}) + [1.0]], dtype=torch.float32)
+    model = ScoreNet()
+    model.eval()
+    with torch.no_grad():
+        out = model(x)
+    assert tuple(out.shape) == (1,)
+    assert torch.isfinite(out).item()
 
 
 # ---------------------------------------------------------------- λ 旋钮

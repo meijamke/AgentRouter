@@ -12,6 +12,7 @@ from scoring_pipeline import (
     ApiResult,
     build_answer_table,
     default_runs_path,
+    default_scoring_model_ids,
     load_run_map,
     normalize_messages,
     run_pipeline,
@@ -250,6 +251,18 @@ def test_default_runs_path_env_override(monkeypatch: pytest.MonkeyPatch):
 def test_default_runs_path_falls_back_to_home_cache(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("AGENTROUTER_RUNS_PATH", raising=False)
     assert default_runs_path() == Path.home() / ".cache" / "agentrouter" / "runs.jsonl"
+
+
+def test_default_scoring_model_ids_excludes_composite():
+    from config import MODEL_PROFILES, MOA_ID
+
+    ids = default_scoring_model_ids()
+    # 复合画像（虚拟、无单一 API 模型/endpoint）不进真实 API 跑分默认候选。
+    assert MOA_ID not in ids
+    assert MOA_ID in MODEL_PROFILES
+    # 三档 + judge 仍在默认候选里。
+    assert "model:deepseek-v4-pro:v1" in ids
+    assert all(not MODEL_PROFILES[m].is_composite for m in ids)
 
 
 def test_load_run_map_missing_file_returns_empty(tmp_path: Path):

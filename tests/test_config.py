@@ -7,7 +7,8 @@ import json
 import pytest
 
 from config import ENDPOINTS, MODEL_PROFILES, MODEL_TIERS, Secrets, load_secrets
-from schema import ModelProfile
+from config import MOA_COOP_GAIN_OFFSET, MOA_ID, MOA_SPEED
+from schema import KIND_COMPOSITE, ModelProfile
 
 
 def _write_secrets(tmp_path, silicon: str = "si-test-1", original: str = "ok-test-2"):
@@ -53,13 +54,52 @@ def test_three_tiers_with_measured_tps_and_params():
 
 
 def test_profiles_indexed_by_id():
-    # 三档 + judge 单独画像（judge 不进档位）。
-    assert set(MODEL_PROFILES) == {p.id for p in MODEL_TIERS.values()} | {"model:deepseek-v4-pro:v1"}
+    # 三档 + judge 单独画像（judge 不进档位）+ MoA 复合画像（虚拟，不进档位/不绑定设备）。
+    assert set(MODEL_PROFILES) == {p.id for p in MODEL_TIERS.values()} | {
+        "model:deepseek-v4-pro:v1",
+        MOA_ID,
+    }
     judge = MODEL_PROFILES["model:deepseek-v4-pro:v1"]
     assert judge.tier == "judge"
     assert judge.api_model == "DeepSeek-V4-Pro"
     assert judge.endpoint == "original"
     assert all(isinstance(p, ModelProfile) for p in MODEL_PROFILES.values())
+
+
+def test_composite_profile_moa_strong_medium_weak():
+    moa = MODEL_PROFILES[MOA_ID]
+    assert moa.kind == KIND_COMPOSITE
+    assert moa.is_composite is True
+    assert moa.tier == "composite"
+    # 提议者 = strong/medium/weak 三档，聚合者 = strong。
+    assert moa.proposers == (
+        MODEL_TIERS["strong"].id,
+        MODEL_TIERS["medium"].id,
+        MODEL_TIERS["weak"].id,
+    )
+    assert moa.aggregator == MODEL_TIERS["strong"].id
+    # 聚合后能力 = 协作增益 offset 占位（每 skill 一个常量，后续真机校准）。
+    assert set(moa.capability) == {"code", "tool", "retrieval", "summary", "skill"}
+    assert all(v == MOA_COOP_GAIN_OFFSET for v in moa.capability.values())
+    # 合成速度 = 占位常量，慢于 single（strong output_tps=150）。
+    assert moa.speed == MOA_SPEED
+    assert moa.speed < MODEL_TIERS["strong"].output_tps
+    # 虚拟画像：无单一 API 模型 / endpoint，无单设备内存。
+    assert moa.api_model == ""
+    assert moa.endpoint == ""
+    assert moa.param_b == 0.0
+    # 路由所需字段已填合成占位，可当普通画像进 score 前向。
+    assert moa.input_tps == MOA_SPEED
+    assert moa.output_tps == MOA_SPEED
+    assert moa.skills == moa.capability
+
+
+def test_composite_profile_not_in_tiers_and_not_bound_to_device():
+    # 复合画像不进三档路由候选、不进单设备绑定（留给 M3.5-②）。
+    assert MOA_ID not in {p.id for p in MODEL_TIERS.values()}
+    from device_env import DEVICE_MODELS
+
+    assert MOA_ID not in DEVICE_MODELS.values()
 
 
 def test_load_secrets_reads_file(tmp_path, capsys):
