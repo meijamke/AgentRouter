@@ -18,9 +18,10 @@
 
 关键点：
 
-- **只依赖三接口**：本模块只 import :mod:`interfaces`（DeviceRegistry / ModelExecutor /
-  RemoteChannel / DeviceState），不 import 设备实现（device_env）或真机/星闪/锁库；
-  registry / channel / executor 全部注入，单测注入 fake、其余逻辑真跑；
+- **只依赖三接口 + 画像数据模型**：本模块只 import :mod:`interfaces`（DeviceRegistry /
+  ModelExecutor / RemoteChannel / DeviceState）与 :mod:`schema`（``ModelProfile``，纯数据
+  模型，供复合画像读 proposers/aggregator），不 import 设备实现（device_env）或真机/星闪/
+  锁库；registry / channel / executor / profiles 全部注入，单测注入 fake、其余逻辑真跑；
 - **只验控制流**：可用性过滤 / 折扣 / 锁 / 换机 / 上云的分支全真测（fake 注入），
   不验「设备选择/跨设备」语义（M3 真机才验）；
 - **锁 = 占用标记 + 租约超时**（纯逻辑，用 registry 的 busy 标记抽象）：``DeviceRegistry``
