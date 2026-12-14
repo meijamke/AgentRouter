@@ -30,6 +30,10 @@
   ``select()`` 对复合画像（``kind == "composite"``）返回一组设备——proposer 各占一台 +
   aggregator 占一台，整组全部可用且空闲才命中；选中时对整组加锁，调用失败整组标记
   失败回退下一个复合实例。单模型路径行为不变。
+- **复合调用（工单 M3.5-③）**：``Agent.run`` 命中复合实例（``Selection.is_composite``）
+  时并行调 k 个 proposer 设备出新回答，再用 MoA「Aggregate-and-Synthesize」提示词
+  （:func:`build_aggregate_synthesize_prompt`）交给 aggregator 设备综合成 1 份回答返回；
+  任一调用失败整组标记失败回退。聚合只针对纯文本回答，工具调用仍回主 agent 执行。
 - **折扣 d = 本端实测速度 ÷ 标准速度**：M1 设备是同一批云模型，d 由注入的默认值提供
   （默认 1.0），真机才实采；
 - **超时即失败**：channel/executor 抛任意异常视为「调用失败」→ 换机；本地耗尽 → 上云。
@@ -38,6 +42,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
@@ -72,6 +77,36 @@ DiscountFn = Callable[[str, str], float]
 def _default_discount(device_id: str, model_id: str) -> float:
     """M1 默认折扣：设备退化为同一批云模型，本端速度 = 标准速度 → d=1.0。"""
     return DEFAULT_DISCOUNT
+
+
+# ------------------------------------------------------------------ MoA 聚合提示词
+
+
+# MoA「Aggregate-and-Synthesize」聚合提示词（复用 together/MoA 原文，工单 M3.5-③）。
+# 让 aggregator 评估多份回答、去偏、综合成一份高质量回复；只针对纯文本回答，
+# 工具调用仍由主 agent 拿到最终回答后照常执行。
+MOA_AGGREGATE_SYNTHESIZE_TEMPLATE = (
+    "You have been provided with a set of responses from various open-source models to "
+    "the latest user query. Your task is to synthesize these responses into a single, "
+    "high-quality response. It is crucial to critically evaluate the information provided "
+    "in these responses, recognizing that some of it may be biased or incorrect. Your "
+    "response should not simply replicate the given answers but should offer a refined, "
+    "accurate, and comprehensive reply to the instruction. Ensure your response is "
+    "well-structured, coherent, and adheres to the highest standards of accuracy and "
+    "reliability.\n\n"
+    "User query:\n{query}\n\n"
+    "Responses from models:\n{responses}"
+)
+
+
+def build_aggregate_synthesize_prompt(query: str, responses: Sequence[str]) -> str:
+    """组装 MoA「Aggregate-and-Synthesize」聚合提示词（复用 MoA 原文）。
+
+    把 k 份 proposer 回答按序编号嵌入 MoA 原文（评估多份、去偏、综合成高质量回复），
+    供 aggregator 模型综合成 1 份回答。``responses`` 顺序稳定（与 proposer 画像顺序一致）。
+    """
+    numbered = "\n".join(f"{i + 1}. {r}" for i, r in enumerate(responses))
+    return MOA_AGGREGATE_SYNTHESIZE_TEMPLATE.format(query=query, responses=numbered)
 
 
 # ------------------------------------------------------------------ 选择结果
@@ -332,7 +367,9 @@ class Agent:
 
     只依赖注入的 :class:`InstanceSelector` / :class:`RemoteChannel` /
     :class:`ModelExecutor`（三接口的 mock 实现），不 import 真机/星闪/锁库。
-    M1 真实接线示例（在入口层做，不在本模块）：::
+    单模型走 ``channel.call``；复合画像（工单 M3.5-③）走 :meth:`_run_composite`：
+    并行 proposer + aggregator 用 MoA 提示词综合。M1 真实接线示例（在入口层做，
+    不在本模块）：::
 
         from device_env import StaticDeviceRegistry, CloudModelExecutor, CloudRemoteChannel
         selector = InstanceSelector(StaticDeviceRegistry())
@@ -352,8 +389,12 @@ class Agent:
     def run(self, ranked_model_ids: Sequence[str], ctx: Context) -> InferenceResult:
         """按画像 id 排序执行推理；执行失败换机，本地候选耗尽 → 上云问询。
 
+        单模型：``channel.call(设备, 画像, ctx)``；复合画像（``Selection.is_composite``）：
+        并行调 k 个 proposer 设备出新回答 → aggregator 用 Aggregate-and-Synthesize
+        提示词综合成 1 份（工单 M3.5-③）。
+
         换机：``channel.call`` 抛任意异常（M1 模拟器里 ``ModelExecutionError`` 表示
-        status != ok，或网络/鉴权异常）→ 标记失败 → 回选择层要下一个候选；
+        status != ok，或网络/鉴权异常）→ 整组/单台标记失败 → 回选择层要下一个候选；
         本地候选耗尽（含全部失败）→ 上云，直接 ``ModelExecutor`` 用 router 首选画像。
         """
         if not ranked_model_ids:
@@ -362,18 +403,55 @@ class Agent:
         self._selector.reset()
         selection = self._selector.select(ranked_model_ids, ctx)
         while not selection.is_cloud:
-            model_id = selection.model_id
-            device_id = selection.device_id
-            assert model_id is not None and device_id is not None  # is_cloud=False 保证
             try:
-                result = self._channel.call(device_id, model_id, ctx)
+                if selection.is_composite:
+                    result = self._run_composite(selection, ctx)
+                else:
+                    model_id = selection.model_id
+                    device_id = selection.device_id
+                    assert model_id is not None and device_id is not None  # is_cloud=False 保证
+                    result = self._channel.call(device_id, model_id, ctx)
             except Exception:
-                # 调用失败 → 换下一台候选。
-                self._selector.mark_failed(device_id)
+                # 调用失败 → 整组（复合）/单台（单模型）标记失败，回下一个候选。
+                self._selector.mark_instance_failed(selection)
                 selection = self._selector.select(ranked_model_ids, ctx)
                 continue
-            self._selector.release(device_id)
+            self._selector.release_instance(selection)
             return result
 
         # 本地候选都不满足 → 上云：用 router 首选画像云侧问询。
         return self._executor.execute(ranked_model_ids[0], ctx)
+
+    def _run_composite(self, selection: Selection, ctx: Context) -> InferenceResult:
+        """复合画像执行：并行 k 个 proposer 出新回答 → aggregator 用 MoA 提示词综合。
+
+        1. 并行调 k 个 proposer 设备（``channel.call``，线程池并发；I/O 密集）；
+        2. 把 k 份回答按序嵌入 Aggregate-and-Synthesize 提示词（MoA 原文）；
+        3. aggregator 设备综合成 1 份回答返回。
+
+        延迟 = max(proposer 延迟) + aggregator 延迟（proposer 并行、aggregator 串行）。
+        聚合只针对纯文本回答，工具调用仍回主 agent 照常执行；任一 proposer / aggregator
+        调用失败 → 异常上抛，由 :meth:`run` 整组标记失败回退下一个复合实例。
+        """
+        proposers = [a for a in selection.assignments if a.role == "proposer"]
+        aggregators = [a for a in selection.assignments if a.role == "aggregator"]
+        if not proposers or len(aggregators) != 1:
+            raise ValueError("复合实例需 ≥1 个 proposer + 恰好 1 个 aggregator")
+        proposer_results = self._parallel_propose(proposers, ctx)
+        responses = [out for out, _ in proposer_results]
+        agg = aggregators[0]
+        prompt = build_aggregate_synthesize_prompt(ctx, responses)
+        output, agg_latency = self._channel.call(agg.device_id, agg.model_id, prompt)
+        total_latency = max((lat for _, lat in proposer_results), default=0.0) + agg_latency
+        return (output, total_latency)
+
+    def _parallel_propose(
+        self, proposers: Sequence[DeviceAssignment], ctx: Context
+    ) -> list[InferenceResult]:
+        """并行调 k 个 proposer 设备，按 proposer 顺序返回 ``(输出, 延迟)`` 列表。"""
+        with ThreadPoolExecutor(max_workers=len(proposers)) as pool:
+            futures = [
+                pool.submit(self._channel.call, a.device_id, a.model_id, ctx)
+                for a in proposers
+            ]
+            return [f.result() for f in futures]
