@@ -2,6 +2,7 @@
 
 - 三档模型画像：weak / medium / strong（实测 input/output token/s）。
 - 参数量 ``param_b`` 仅用于内存预估，不作速度代理。
+- MoA 复合画像 ``moa:strong+medium+weak``（工单 M3.5-①，虚拟画像，不进单设备绑定）。
 - 密钥从 ``~/.agentrouter/secrets.json`` 读取（:func:`load_secrets`），
   严禁走环境变量（DSH 执行环境会剥掉含 ``KEY`` 的变量），严禁打印/回显密钥。
 """
@@ -13,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from schema import ModelProfile
+from schema import KIND_COMPOSITE, ModelProfile
+from skill_eval import SKILLS
 
 # endpoint 名 → baseURL。
 ENDPOINTS: Mapping[str, str] = {
@@ -60,16 +62,51 @@ _JUDGE = ModelProfile(
     param_b=671,
 )
 
-# 档位 → 画像。
+# ---- MoA 复合画像（工单 M3.5-①）----
+
+# 第一个复合画像 id。
+MOA_ID = "moa:strong+medium+weak"
+
+# 协作增益 offset：聚合后能力 = 聚合者(strong) 的 per-skill + 本常量（占位，后续真机校准）。
+# strong 的 per-skill 由 skill_eval 在运行时生成，static config 只存 offset；
+# M3.5-② 真机校准时把 strong 实测 per-skill 叠加上来。
+MOA_COOP_GAIN_OFFSET = 0.05
+
+# 合成速度占位（token/s）：并行 proposer + aggregator，慢于 single（strong output_tps=150）。
+# 具体值后续真机校准。
+MOA_SPEED = 60.0
+
+# 复合画像是虚拟画像：api_model/endpoint 为空串，param_b 为 0（无单设备内存预估），
+# input_tps/output_tps 填合成速度占位，skills/capability 填协作增益 offset 占位，
+# 从而不改 score 网络结构即可当普通画像进排序（不进单设备绑定，留给 M3.5-②）。
+_MOA_CAPABILITY: dict[str, float] = {s: MOA_COOP_GAIN_OFFSET for s in SKILLS}
+_MOA = ModelProfile(
+    id=MOA_ID,
+    tier="composite",
+    api_model="",
+    endpoint="",
+    input_tps=MOA_SPEED,
+    output_tps=MOA_SPEED,
+    param_b=0.0,
+    skills=_MOA_CAPABILITY,
+    kind=KIND_COMPOSITE,
+    proposers=(_STRONG.id, _MEDIUM.id, _WEAK.id),
+    aggregator=_STRONG.id,
+    capability=_MOA_CAPABILITY,
+    speed=MOA_SPEED,
+)
+
+# 档位 → 画像（复合画像不进档位：它是虚拟画像，不进三档路由候选、不进单设备绑定）。
 MODEL_TIERS: Mapping[str, ModelProfile] = {
     "weak": _WEAK,
     "medium": _MEDIUM,
     "strong": _STRONG,
 }
 
-# 画像 id → 画像（路由器输出画像 id 排序，按此 key 查；judge 画像额外挂入）。
+# 画像 id → 画像（路由器输出画像 id 排序，按此 key 查；judge / 复合画像额外挂入）。
 MODEL_PROFILES: dict[str, ModelProfile] = {p.id: p for p in MODEL_TIERS.values()}
 MODEL_PROFILES[_JUDGE.id] = _JUDGE
+MODEL_PROFILES[_MOA.id] = _MOA
 
 # 密钥文件默认路径（~/.agentrouter/secrets.json）。
 _SECRETS_PATH = Path.home() / ".agentrouter" / "secrets.json"

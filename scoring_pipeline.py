@@ -451,6 +451,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def default_scoring_model_ids() -> list[str]:
+    """跑分默认候选 = 全部真实单模型画像（排除虚拟复合画像）。
+
+    复合画像（``kind == "composite"``）无单一 API 模型 / endpoint，不能走真实 API 跑分。
+    """
+    return [m for m, p in config.MODEL_PROFILES.items() if not p.is_composite]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
@@ -458,7 +466,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from twinrouterbench.loader import load_question_bank
 
     records = load_question_bank(data_dir=args.data_dir)
-    model_ids = args.model_id if args.model_id else list(config.MODEL_PROFILES)
+    model_ids = args.model_id if args.model_id else default_scoring_model_ids()
     runs_path = Path(args.runs_path) if args.runs_path else default_runs_path()
 
     summary = run_pipeline(

@@ -43,13 +43,19 @@ _PARAM_REF = 1000.0  # log10(param_b+1)/log10(1000) → [0,1]
 
 
 def profile_features(profile: ModelProfile, skills: Mapping[str, float]) -> list[float]:
-    """模型画像 → 8 维画像特征向量（顺序见模块 docstring）。"""
+    """模型画像 → 8 维画像特征向量（顺序见模块 docstring）。
+
+    5 个 per-skill 能力分：以 ``skills``（skill_eval 的实时画像）为准，缺键时回退到
+    画像自带的 ``profile.skills``——单模型画像默认为空（行为不变）；复合画像自带聚合后
+    能力占位（见 :mod:`config`），从而当普通画像进排序（不改 score 网络结构）。
+    """
     param_b = max(profile.param_b, 0.0)
+    merged_skills = {**profile.skills, **skills}
     return [
         profile.input_tps / _TPS_REF,
         profile.output_tps / _TPS_REF,
         math.log10(param_b + 1.0) / math.log10(_PARAM_REF + 1.0),
-        *(float(skills.get(s, 0.0)) for s in SKILLS),
+        *(float(merged_skills.get(s, 0.0)) for s in SKILLS),
     ]
 
 
