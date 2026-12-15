@@ -11,7 +11,7 @@
   | endpoint 名 | baseURL | key 字段名 |
   |---|---|---|
   | `siliconflow` | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` |
-  | `original` | `https://113.46.219.251/v1` | `ORIGINAL_API_KEY` |
+  | `original` | （见 secrets.json 的 `ORIGINAL_BASE_URL`） | `ORIGINAL_API_KEY` |
 
   模型 id 命名：画像 id 用 `model:<名称>:v<版本>` 格式，三档映射如下（2026-12-03 定版）：
 

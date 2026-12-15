@@ -22,7 +22,8 @@ def _write_secrets(tmp_path, silicon: str = "si-test-1", original: str = "ok-tes
 
 def test_endpoints_match_design():
     assert ENDPOINTS["siliconflow"] == "https://api.siliconflow.cn/v1"
-    assert ENDPOINTS["original"] == "https://113.46.219.251/v1"
+    # original 是自建内部 endpoint，baseURL 从 secrets.json 读、不入库，这里只验类型。
+    assert isinstance(ENDPOINTS["original"], str)
 
 
 def test_three_tiers_with_measured_tps_and_params():

@@ -17,10 +17,25 @@ from typing import Mapping
 from schema import KIND_COMPOSITE, ModelProfile
 from skill_eval import SKILLS
 
-# endpoint 名 → baseURL。
+
+def _original_base_url() -> str:
+    """original endpoint 的 baseURL 从 ~/.agentrouter/secrets.json 读（内部地址，不入库）。"""
+    p = Path.home() / ".agentrouter" / "secrets.json"
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            v = data.get("ORIGINAL_BASE_URL")
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    except Exception:
+        pass
+    return ""
+
+
+# endpoint 名 → baseURL。original 是自建内部 endpoint，baseURL 不入库（读 secrets.json）。
 ENDPOINTS: Mapping[str, str] = {
     "siliconflow": "https://api.siliconflow.cn/v1",
-    "original": "https://113.46.219.251/v1",
+    "original": _original_base_url(),
 }
 
 # 三档模型画像（统一 SiliconFlow；速度 tps 为实测值，见各档 input_tps/output_tps）。
