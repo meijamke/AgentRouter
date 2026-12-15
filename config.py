@@ -67,33 +67,38 @@ _JUDGE = ModelProfile(
 # 第一个复合画像 id。
 MOA_ID = "moa:strong+medium+weak"
 
-# 协作增益 offset：聚合后能力 = 聚合者(strong) 的 per-skill + 本常量（占位，后续真机校准）。
-# strong 的 per-skill 由 skill_eval 在运行时生成，static config 只存 offset；
-# M3.5-② 真机校准时把 strong 实测 per-skill 叠加上来。
+# 协作增益 offset（能力内插）：聚合后能力 = 聚合者(strong) 的 per-skill + 本常量（占位，
+# 后续真机校准）。strong 的 per-skill 由 skill_eval 在运行时生成，static config 只存
+# offset，路由时由 routing_eval.composite_skill_profile 叠加（工单 M3.5-④）。
 MOA_COOP_GAIN_OFFSET = 0.05
 
-# 合成速度占位（token/s）：并行 proposer + aggregator，慢于 single（strong output_tps=150）。
-# 具体值后续真机校准。
-MOA_SPEED = 60.0
+# 复合画像速度（token/s）「速度连续映射」（工单 M3.5-④）：由聚合者 strong 实测速度连续
+# 映射得到——输入速度 = strong 输入速度（聚合者读入全文，落在 score 训练分布 [467,550]
+# 内）；输出速度 = strong 输出速度 / 2（proposer→aggregator 两轮串行输出，慢于 single）。
+# 原「单值占位同时填 input/output」会让 input_tps 落在训练分布外，造成 score 画像特征
+# 失配。数值为占位，后续真机校准。
+MOA_INPUT_TPS = _STRONG.input_tps  # 467.0
+MOA_OUTPUT_TPS = _STRONG.output_tps / 2.0  # 75.0
 
-# 复合画像是虚拟画像：api_model/endpoint 为空串，param_b 为 0（无单设备内存预估），
-# input_tps/output_tps 填合成速度占位，skills/capability 填协作增益 offset 占位，
-# 从而不改 score 网络结构即可当普通画像进排序（不进单设备绑定，留给 M3.5-②）。
+# 复合画像是虚拟画像：api_model/endpoint 为空串；param_b 用聚合者 strong 的 671（复合
+# 档位 = 聚合者档位，落在 score 训练分布 [7,671] 内，原 0 落在分布外）；input_tps/
+# output_tps 用上面的连续映射速度；skills/capability 存协作增益 offset 占位。从而不改
+# score 网络结构即可当普通画像进排序（不进单设备绑定，留给 M3.5-②）。
 _MOA_CAPABILITY: dict[str, float] = {s: MOA_COOP_GAIN_OFFSET for s in SKILLS}
 _MOA = ModelProfile(
     id=MOA_ID,
     tier="composite",
     api_model="",
     endpoint="",
-    input_tps=MOA_SPEED,
-    output_tps=MOA_SPEED,
-    param_b=0.0,
+    input_tps=MOA_INPUT_TPS,
+    output_tps=MOA_OUTPUT_TPS,
+    param_b=_STRONG.param_b,
     skills=_MOA_CAPABILITY,
     kind=KIND_COMPOSITE,
     proposers=(_STRONG.id, _MEDIUM.id, _WEAK.id),
     aggregator=_STRONG.id,
     capability=_MOA_CAPABILITY,
-    speed=MOA_SPEED,
+    speed=MOA_OUTPUT_TPS,
 )
 
 # 档位 → 画像（复合画像不进档位：它是虚拟画像，不进三档路由候选、不进单设备绑定）。

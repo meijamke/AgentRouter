@@ -43,7 +43,7 @@ from answer_table import AnswerTable
 from context_encoder import ContextFeatures
 from device_env import CloudModelExecutor, CloudRemoteChannel, StaticDeviceRegistry
 from interfaces import ModelExecutor, RemoteChannel
-from router import LAMBDA_DEFAULT, ScoreNet
+from router import COMPOSITE_LAMBDA_DEFAULT, LAMBDA_DEFAULT, ScoreNet
 from scoring_pipeline import normalize_messages
 
 # 路由候选 = 三档模型画像（weak / medium / strong），与 train 的 GT 一致。
@@ -51,6 +51,10 @@ TIER_MODEL_IDS: tuple[str, ...] = tuple(p.id for p in config.MODEL_TIERS.values(
 WEAK_ID: str = config.MODEL_TIERS["weak"].id
 MEDIUM_ID: str = config.MODEL_TIERS["medium"].id
 STRONG_ID: str = config.MODEL_TIERS["strong"].id
+
+# 复合画像 id（工单 M3.5-④）：复合路由候选 = 三档 + 复合画像。
+COMPOSITE_ID: str = config.MOA_ID
+ALL_ROUTING_MODEL_IDS: tuple[str, ...] = TIER_MODEL_IDS + (COMPOSITE_ID,)
 
 
 # ---------------------------------------------------------------- 上下文组装
@@ -138,6 +142,56 @@ def rank_models(
 ) -> list[str]:
     """score 降序 → 画像 id 排序（router 输出，不含设备）。"""
     return score_models(model, record, skill_profile, model_ids, prev_correct, lam)[0]
+
+
+# ---------------------------------------------------------------- 复合路由（M3.5-④）
+
+def composite_skill_profile(
+    skill_profile: Mapping[str, Mapping[str, float]],
+    offset: float = config.MOA_COOP_GAIN_OFFSET,
+) -> dict[str, float]:
+    """复合画像的「能力内插」：聚合后 per-skill = 聚合者(strong) per-skill + 协作增益 offset。
+
+    夹到 ``[0, 1]``（skill 正确率有界），使复合画像能力落在 score 训练分布（skill ∈ [0,1]）
+    内；缺聚合者观测的 skill 回退到 offset（与 config 静态占位一致）。
+    """
+    aggregator_id = config.MODEL_PROFILES[COMPOSITE_ID].aggregator
+    agg = skill_profile.get(aggregator_id, {})
+    return {
+        s: min(1.0, float(agg.get(s, 0.0)) + offset)
+        for s in skill_eval.SKILLS
+    }
+
+
+def skill_profile_with_composite(
+    skill_profile: Mapping[str, Mapping[str, float]],
+) -> dict[str, Mapping[str, float]]:
+    """把复合画像的插值能力挂进 skill_profile，供 :func:`route_features` 读取。"""
+    return {**skill_profile, COMPOSITE_ID: composite_skill_profile(skill_profile)}
+
+
+def rank_models_with_composite(
+    model: ScoreNet,
+    record: Mapping[str, object],
+    skill_profile: Mapping[str, Mapping[str, float]],
+    prev_correct: bool | None = None,
+    *,
+    lam: float = COMPOSITE_LAMBDA_DEFAULT,
+) -> list[str]:
+    """复合路由排序：三档 + 复合画像，λ 默认延迟优先（默认不走 MoA）。
+
+    质量优先（λ=LAMBDA_QUALITY）→ 复合档 top-1；延迟优先（λ=LAMBDA_LATENCY，默认）→
+    回落 single strong/medium。复用 :func:`rank_models`，复合画像能力由
+    :func:`composite_skill_profile` 内插、速度由 config 连续映射（M3.5-④）。
+    """
+    return rank_models(
+        model,
+        record,
+        skill_profile_with_composite(skill_profile),
+        model_ids=ALL_ROUTING_MODEL_IDS,
+        prev_correct=prev_correct,
+        lam=lam,
+    )
 
 
 # ---------------------------------------------------------------- 路由结果

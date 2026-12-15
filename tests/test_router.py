@@ -67,8 +67,8 @@ def test_profile_features_composite_reads_as_ordinary_profile():
     # 合成速度（慢于 single）归一化后落在 [0,1]。
     assert 0.0 <= feats[0] <= 1.0
     assert 0.0 <= feats[1] <= 1.0
-    # param_b=0（虚拟画像，无单设备内存）→ 内存特征 0。
-    assert feats[2] == 0.0
+    # param_b=671（聚合者 strong 档位）→ 内存特征非 0、落在 score 训练分布 [0,1] 内。
+    assert 0.0 < feats[2] <= 1.0
     # 5 个 skill 分 = 画像自带聚合后能力占位（无实时 skill_profile 时回退 profile.skills）。
     assert feats[3:8] == [moa.capability[s] for s in ("code", "tool", "retrieval", "summary", "skill")]
 
