@@ -1,0 +1,274 @@
+"""M3-⑦ 真实设备轨迹采集 device_trajectory.py 的单测（fake 注入，控制流真测，无网络无真机）。
+
+覆盖：
+- StepObservation / DeviceTrajectoryStep schema：to_dict / from_dict 往返一致；
+- estimate_tokens：token 估算（接口不回 usage，文档化估算）；
+- DeviceTrajectoryStore：JSONL 追加落盘（断点续存）+ load / existing_prefix_ids 去重；
+- DeviceTrajectoryCollector.collect_step：复用 score_models + agent 控制流，fake
+  channel/executor 注入，验证 step 字段 = 打分/选模型/执行各步真实搬运，observation
+  的 success 由 judge 判、端到端时延由 channel 回传，不伪造；
+- observe_all：采集全候选档，凑齐 answer_table[prefix][model_id]（每步 3 模型观测）；
+- collect_device_trajectories：多步按 instance 分组 + prev_correct 串接 + resume + limit。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import routing_eval
+import device_trajectory
+from agent import InstanceSelector
+from device_env import DEVICE_MODELS, StaticDeviceRegistry
+from device_trajectory import (
+    DeviceCollectionSummary,
+    DeviceTrajectoryCollector,
+    DeviceTrajectoryStep,
+    DeviceTrajectoryStore,
+    StepObservation,
+    collect_device_trajectories,
+    estimate_tokens,
+    observation_from_dict,
+    observation_to_dict,
+    step_from_dict,
+    step_to_dict,
+    step_prefix_id,
+)
+from router import ScoreNet
+
+WEAK = routing_eval.WEAK_ID
+MEDIUM = routing_eval.MEDIUM_ID
+STRONG = routing_eval.STRONG_ID
+TIERS = [WEAK, MEDIUM, STRONG]
+
+
+def _record(pid: str, *, instance_id: str = "inst1", step_index: int = 0, benchmark: str = "qmsum") -> dict:
+    return {
+        "id": pid,
+        "instance_id": instance_id,
+        "step_index": step_index,
+        "benchmark": benchmark,
+        "messages": [{"role": "user", "content": f"prefix {pid}"}],
+        "total_steps": 2,
+    }
+
+
+def _obs(success=True, latency=42.0, in_tokens=3, out_tokens=2) -> StepObservation:
+    return StepObservation(
+        success=success,
+        end_to_end_latency_ms=latency,
+        input_tokens=in_tokens,
+        output_tokens=out_tokens,
+    )
+
+
+def _step(instance_id="inst1", step_index=0) -> DeviceTrajectoryStep:
+    return DeviceTrajectoryStep(
+        instance_id=instance_id,
+        step_index=step_index,
+        benchmark="qmsum",
+        context="user: prefix p1",
+        ranked=(STRONG, MEDIUM, WEAK),
+        scores={WEAK: 0.1, MEDIUM: 0.5, STRONG: 0.9},
+        selected_model_id=STRONG,
+        selected_device_id="device-strong",
+        is_cloud=False,
+        output="real-out",
+        observations={STRONG: _obs()},
+        total_steps=2,
+        collected_at="2026-12-15T00:00:00+00:00",
+    )
+
+
+# ---------------------------------------------------------------- schema 往返
+
+
+def test_step_prefix_id_format():
+    assert step_prefix_id("inst1", 3) == "inst1@3"
+
+
+def test_observation_to_from_dict_roundtrip():
+    obs = _obs(success=True, latency=12.5, in_tokens=7, out_tokens=8)
+    assert observation_from_dict(observation_to_dict(obs)) == obs
+
+
+def test_observation_from_dict_tolerates_missing():
+    obs = observation_from_dict({})
+    assert obs.success is None
+    assert obs.end_to_end_latency_ms == 0.0
+    assert obs.input_tokens == 0
+
+
+def test_step_to_from_dict_roundtrip():
+    step = _step()
+    restored = step_from_dict(step_to_dict(step))
+    assert restored == step
+
+
+def test_estimate_tokens():
+    assert estimate_tokens(None) == 0
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("1234") == 1  # 4 字符 → ceil(4/4)=1
+    assert estimate_tokens("12345") == 2  # 5 字符 → ceil(5/4)=2
+    assert estimate_tokens("四个字符啊") == 2  # 5 字符 → ceil(5/4)=2
+
+
+# ---------------------------------------------------------------- 落盘 + 断点续存
+
+
+def test_store_append_flushes_to_jsonl(tmp_path: Path):
+    store = DeviceTrajectoryStore(tmp_path / "t.jsonl")
+    store.append(_step("inst1", 0))
+    store.append(_step("inst2", 0))
+
+    loaded = store.load()
+    assert [s.instance_id for s in loaded] == ["inst1", "inst2"]
+    lines = (tmp_path / "t.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["instance_id"] == "inst1"
+
+
+def test_store_existing_prefix_ids(tmp_path: Path):
+    store = DeviceTrajectoryStore(tmp_path / "t.jsonl")
+    store.append(_step("inst1", 0))
+    store.append(_step("inst1", 1))
+    assert store.existing_prefix_ids() == {"inst1@0", "inst1@1"}
+
+
+def test_store_load_missing_file_is_empty(tmp_path: Path):
+    store = DeviceTrajectoryStore(tmp_path / "missing.jsonl")
+    assert store.load() == []
+    assert store.existing_prefix_ids() == set()
+
+
+# ---------------------------------------------------------------- 采集点（控制流真测）
+
+
+def _collector(tmp_path: Path, *, judge=None, observe_all=False):
+    """用 fake channel/executor 接线 collector（本地候选充足 → 走 channel，不上云）。"""
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeChannel:
+        def call(self, device_id: str, model_id: str, ctx):
+            calls.append((device_id, model_id, ctx))
+            return ("real-out", 42.0)
+
+    class _FakeExecutor:
+        def execute(self, model_id: str, ctx):
+            raise AssertionError("本地候选充足，不该上云")
+
+    model = ScoreNet()
+    store = DeviceTrajectoryStore(tmp_path / "t.jsonl")
+    collector = DeviceTrajectoryCollector(
+        model,
+        {},
+        InstanceSelector(StaticDeviceRegistry()),
+        _FakeChannel(),
+        _FakeExecutor(),
+        store,
+        judge=judge,
+        observe_all=observe_all,
+        candidate_devices={m: d for d, m in DEVICE_MODELS.items()},
+    )
+    return collector, store, calls
+
+
+def test_collect_step_records_routed_observation(tmp_path: Path):
+    collector, store, calls = _collector(tmp_path, judge=lambda rec, out: out == "real-out")
+    step = collector.collect_step(_record("p1"))
+
+    # 身份 + 路由细节来自打分/选模型/执行各步真实搬运。
+    assert step.prefix_id == "inst1@0"
+    assert step.instance_id == "inst1"
+    assert step.step_index == 0
+    assert step.benchmark == "qmsum"
+    assert set(step.ranked) == set(TIERS)
+    assert step.selected_model_id == step.ranked[0]  # 选中模型 = 打分首选
+    assert step.selected_device_id is not None
+    assert step.is_cloud is False
+    assert step.output == "real-out"
+
+    # 观测：success 由 judge 判、端到端时延由 channel 回传，不伪造。
+    obs = step.observations[step.selected_model_id]
+    assert obs.success is True
+    assert obs.end_to_end_latency_ms == 42.0
+    assert obs.input_tokens > 0
+
+    # 已落盘且可读回；执行真实走了 channel（本地候选充足）。
+    assert store.load() == [step]
+    assert len(calls) == 1
+
+
+def test_collect_step_without_judge_leaves_success_none(tmp_path: Path):
+    collector, _, _ = _collector(tmp_path, judge=None)
+    step = collector.collect_step(_record("p1"))
+    obs = step.observations[step.selected_model_id]
+    assert obs.success is None  # 未接 judge → 不伪造 correct
+    assert obs.end_to_end_latency_ms == 42.0
+
+
+def test_collect_step_observe_all_records_all_candidates(tmp_path: Path):
+    collector, store, calls = _collector(tmp_path, judge=lambda rec, out: True, observe_all=True)
+    step = collector.collect_step(_record("p1"))
+
+    # 选中模型执行 1 次 + 其余 2 档各执行 1 次 = 3 次 channel.call。
+    assert set(step.observations) == set(TIERS)
+    assert len(calls) == 3
+    assert all(o.success is True for o in step.observations.values())
+
+
+# ---------------------------------------------------------------- 多步批量采集
+
+
+def test_collect_device_trajectories_threads_prev_correct(tmp_path: Path, monkeypatch):
+    """多步：同一 instance 内上一步选中模型的 success 作为下一步 prev_correct。"""
+    collector, _, _ = _collector(tmp_path, judge=lambda rec, out: int(rec["step_index"]) != 1)
+    prev_seen: list[bool | None] = []
+    orig = device_trajectory.routing_eval.score_models
+
+    def spy(model, record, skill_profile, prev_correct=None, model_ids=None):
+        prev_seen.append(prev_correct)
+        return orig(model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids)
+
+    monkeypatch.setattr(device_trajectory.routing_eval, "score_models", spy)
+
+    records = [
+        _record("p1", instance_id="inst1", step_index=0),
+        _record("p2", instance_id="inst1", step_index=1),
+        _record("p3", instance_id="inst1", step_index=2),
+    ]
+    # judge: step_index==0 → True；step_index==1 → False；step_index==2 → True。
+    collect_device_trajectories(collector, records)
+
+    assert prev_seen == [None, True, False]
+
+
+def test_collect_device_trajectories_resume_skips_existing(tmp_path: Path):
+    collector, store, calls = _collector(tmp_path)
+    records = [
+        _record("p1", instance_id="inst1", step_index=0),
+        _record("p2", instance_id="inst2", step_index=0),
+    ]
+
+    summary = collect_device_trajectories(collector, records)
+    assert summary.collected == 2
+    assert summary.skipped == 0
+    assert len(calls) == 2
+
+    # 重跑：已落盘的 2 步全跳过，不再执行（断点续存）。
+    summary2 = collect_device_trajectories(collector, records + [_record("p3", instance_id="inst3", step_index=0)])
+    assert summary2.collected == 1
+    assert summary2.skipped == 2
+    assert len(calls) == 3
+    assert [s.instance_id for s in store.load()] == ["inst1", "inst2", "inst3"]
+
+
+def test_collect_device_trajectories_limit_takes_first_n(tmp_path: Path):
+    collector, _, calls = _collector(tmp_path)
+    records = [_record(f"p{i}", instance_id=f"inst{i}", step_index=0) for i in range(5)]
+    summary = collect_device_trajectories(collector, records, limit=2, resume=False)
+    assert summary.steps == 2
+    assert summary.collected == 2
+    assert len(calls) == 2
+    assert isinstance(summary, DeviceCollectionSummary)
+    assert summary.trajectories_path.endswith("t.jsonl")
