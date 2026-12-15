@@ -72,6 +72,10 @@
 
 > 注：以上为训练分布内（TwinRouterBench 前缀）成绩；分布外泛化见 M3 的 OOD 评测。
 
+<div align="center">
+<img src="diagrams/m1-pareto.png" width="80%" alt="M1 质量-延迟帕累托（三档模型正确率 vs 延迟）">
+</div>
+
 ## 快速开始
 
 ```bash
