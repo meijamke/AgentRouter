@@ -255,7 +255,7 @@ def test_mesh_registry_and_channel_wire_into_instance_selector_and_agent():
     cloud_executor = EchoExecutor(result=("cloud-fallback", 1.0))
     agent = Agent(selector, node_a.channel, cloud_executor)
 
-    output, latency = agent.run([MODEL_MID], "route to mesh peer")
+    _, (output, latency) = agent.run([MODEL_MID], "route to mesh peer")
     assert output == "echo:route to mesh peer"  # 命中 device-b（部署 MODEL_MID）直连执行
     assert latency == 3.5
     assert cloud_executor.calls == []  # 未上云
@@ -270,6 +270,6 @@ def test_mesh_selector_cloud_fallback_when_no_peer_deploys_model():
     agent = Agent(selector, node_a.channel, cloud_executor)
 
     # 没有任何邻居部署 model:absent → 本地候选耗尽 → 上云。
-    output, latency = agent.run(["model:absent:v1"], "no local peer")
+    _, (output, latency) = agent.run(["model:absent:v1"], "no local peer")
     assert output == "cloud-fallback"
     assert cloud_executor.calls == [("model:absent:v1", "no local peer")]

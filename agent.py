@@ -386,7 +386,9 @@ class Agent:
         self._channel = channel
         self._executor = executor
 
-    def run(self, ranked_model_ids: Sequence[str], ctx: Context) -> InferenceResult:
+    def run(
+        self, ranked_model_ids: Sequence[str], ctx: Context
+    ) -> tuple[Selection, InferenceResult]:
         """按画像 id 排序执行推理；执行失败换机，本地候选耗尽 → 上云问询。
 
         单模型：``channel.call(设备, 画像, ctx)``；复合画像（``Selection.is_composite``）：
@@ -396,6 +398,10 @@ class Agent:
         换机：``channel.call`` 抛任意异常（M1 模拟器里 ``ModelExecutionError`` 表示
         status != ok，或网络/鉴权异常）→ 整组/单台标记失败 → 回选择层要下一个候选；
         本地候选耗尽（含全部失败）→ 上云，直接 ``ModelExecutor`` 用 router 首选画像。
+
+        返回 ``(selection, (output, latency_ms))``：``selection`` 是**实际执行**的最终
+        选择（换机/上云兜底后），``output`` / ``latency_ms`` 是该选择的推理结果。
+        上层据此回填「选中模型/设备/is_cloud」，避免先预选再重选造成的错标（C1/M4）。
         """
         if not ranked_model_ids:
             raise ValueError("ranked_model_ids 不能为空")
@@ -417,10 +423,10 @@ class Agent:
                 selection = self._selector.select(ranked_model_ids, ctx)
                 continue
             self._selector.release_instance(selection)
-            return result
+            return selection, result
 
         # 本地候选都不满足 → 上云：用 router 首选画像云侧问询。
-        return self._executor.execute(ranked_model_ids[0], ctx)
+        return selection, self._executor.execute(ranked_model_ids[0], ctx)
 
     def _run_composite(self, selection: Selection, ctx: Context) -> InferenceResult:
         """复合画像执行：并行 k 个 proposer 出新回答 → aggregator 用 MoA 提示词综合。

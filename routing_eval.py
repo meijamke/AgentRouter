@@ -253,15 +253,16 @@ def run_route(
 ) -> RoutingResult:
     """端到端：打分 → 实例选择 → 执行（真实云 API）。
 
-    先 ``selector.select`` 记录选中的模型/设备，再交给 :class:`agent.Agent` 真执行
-    （M1 设备退化为同一批云模型，``cloud`` 选择结果仍会由 agent 上云补首发问询）。
+    打分排序后直接交给 :class:`agent.Agent` 真执行（M1 设备退化为同一批云模型，
+    ``cloud`` 选择结果仍会由 agent 上云补首发问询）；``selected_*`` / ``is_cloud``
+    用 :meth:`Agent.run` 返回的**实际执行** Selection 填充，换机/上云兜底时报告与
+    实际执行一致（M4）。
     """
     ranked, scores = score_models(
         model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids, lam=lam
     )
     ctx = assemble_context(record)
-    selection: Selection = selector.select(ranked, ctx)
-    output, latency = Agent(selector, channel, executor).run(ranked, ctx)
+    selection, (output, latency) = Agent(selector, channel, executor).run(ranked, ctx)
     return RoutingResult(
         prefix_id=record_id(record),
         ranked=tuple(ranked),

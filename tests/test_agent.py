@@ -263,8 +263,10 @@ def test_agent_failover_to_next_model_device():
     selector = InstanceSelector(registry)
     agent = Agent(selector, channel, FakeExecutor())
 
-    output, latency = agent.run([MODEL_WEAK, MODEL_MEDIUM], CTX)
+    selection, (output, latency) = agent.run([MODEL_WEAK, MODEL_MEDIUM], CTX)
 
+    # 换机后返回的实际选择 = 第二候选（medium），而非首次命中的 weak。
+    assert selection == Selection(MODEL_MEDIUM, "device-medium")
     assert (output, latency) == ("medium-out", 5.0)
     assert channel.calls == [
         ("device-weak", MODEL_WEAK, CTX),
@@ -284,8 +286,9 @@ def test_agent_failover_within_same_model_to_second_device():
     selector = InstanceSelector(registry)
     agent = Agent(selector, channel, FakeExecutor())
 
-    output, _ = agent.run([MODEL_WEAK], CTX)
+    selection, (output, _) = agent.run([MODEL_WEAK], CTX)
 
+    assert selection == Selection(MODEL_WEAK, "device-b")
     assert output == "weak-out"
     assert [d for d, _, _ in channel.calls] == ["device-a", "device-b"]
 
@@ -299,9 +302,11 @@ def test_agent_failover_on_generic_exception():
     executor = FakeExecutor(result=("cloud-out", 3.0))
     agent = Agent(InstanceSelector(registry), _Boom(), executor)
 
-    output, _ = agent.run([MODEL_WEAK], CTX)
+    selection, (output, _) = agent.run([MODEL_WEAK], CTX)
 
-    # 唯一本地候选失败 → 上云。
+    # 唯一本地候选失败 → 上云；返回的实际选择 = cloud。
+    assert selection.is_cloud is True
+    assert selection.model_id is None and selection.device_id is None
     assert output == "cloud-out"
     assert executor.calls == [(MODEL_WEAK, CTX)]
 
@@ -313,8 +318,9 @@ def test_agent_cloud_fallback_when_no_local_candidates():
     executor = FakeExecutor(result=("cloud-out", 3.0))
     agent = Agent(InstanceSelector(FakeRegistry()), FakeChannel(), executor)
 
-    output, latency = agent.run([MODEL_WEAK], CTX)
+    selection, (output, latency) = agent.run([MODEL_WEAK], CTX)
 
+    assert selection.is_cloud is True
     assert (output, latency) == ("cloud-out", 3.0)
     assert executor.calls == [(MODEL_WEAK, CTX)]  # 直接云侧问询
 

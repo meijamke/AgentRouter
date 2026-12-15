@@ -17,7 +17,7 @@ import torch
 import routing_eval
 from agent import InstanceSelector
 from answer_table import AnswerEntry
-from device_env import DEVICE_MODELS, StaticDeviceRegistry
+from device_env import DEVICE_MODELS, ModelExecutionError, StaticDeviceRegistry
 from router import INPUT_DIM, ScoreNet
 from train import Query
 
@@ -130,6 +130,79 @@ def test_run_route_executes_via_channel_and_returns_output():
         d for d, m in DEVICE_MODELS.items() if m == result.selected_model_id
     )
     assert calls == [(expected_device, result.selected_model_id, routing_eval.assemble_context(record))]
+
+
+# ---------------------------------------------------------------- 兜底错标回归（M4）
+
+def test_run_route_reports_actual_selection_after_failover(monkeypatch):
+    """换机兜底：首选设备调用失败 → 换机到次选；报告的选中项 = 实际执行的次选。"""
+    model = ScoreNet()
+    selector = InstanceSelector(StaticDeviceRegistry())
+    monkeypatch.setattr(
+        routing_eval,
+        "score_models",
+        lambda model_, record, skill_profile, prev_correct=None, model_ids=None, lam=1.0: (
+            [STRONG, MEDIUM, WEAK],
+            {STRONG: 0.9, MEDIUM: 0.5, WEAK: 0.1},
+        ),
+    )
+    calls: list[tuple[str, str, str]] = []
+
+    class _FailingStrongChannel:
+        def call(self, device_id: str, model_id: str, ctx):
+            calls.append((device_id, model_id, ctx))
+            if device_id == "device-strong":
+                raise ModelExecutionError(model_id, "timeout", 45000.0, "boom")
+            return ("medium-out", 9.0)
+
+    class _NoCloud:
+        def execute(self, model_id: str, ctx):
+            raise AssertionError("换机命中 MEDIUM，不该上云")
+
+    result = routing_eval.run_route(
+        model, _record("p"), {}, selector, _FailingStrongChannel(), _NoCloud()
+    )
+
+    assert result.selected_model_id == MEDIUM
+    assert result.selected_device_id == "device-medium"
+    assert result.is_cloud is False
+    assert result.output == "medium-out"
+    assert [d for d, _, _ in calls] == ["device-strong", "device-medium"]
+
+
+def test_run_route_reports_cloud_when_local_exhausted(monkeypatch):
+    """上云兜底：本地候选全部失败 → 上云；报告 is_cloud=True 而非首次预选。"""
+    model = ScoreNet()
+    selector = InstanceSelector(StaticDeviceRegistry())
+    monkeypatch.setattr(
+        routing_eval,
+        "score_models",
+        lambda model_, record, skill_profile, prev_correct=None, model_ids=None, lam=1.0: (
+            [STRONG, MEDIUM, WEAK],
+            {STRONG: 0.9, MEDIUM: 0.5, WEAK: 0.1},
+        ),
+    )
+
+    class _Boom:
+        def call(self, device_id: str, model_id: str, ctx):
+            raise ModelExecutionError(model_id, "timeout", 45000.0, "boom")
+
+    class _Cloud:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def execute(self, model_id: str, ctx):
+            self.calls.append((model_id, ctx))
+            return ("cloud-out", 3.0)
+
+    cloud = _Cloud()
+    result = routing_eval.run_route(model, _record("p"), {}, selector, _Boom(), cloud)
+
+    assert result.is_cloud is True
+    assert result.selected_device_id is None
+    assert result.selected_model_id is None  # run_route 口径：上云时 selected_model_id 记 None
+    assert result.output == "cloud-out"
+    assert cloud.calls == [(STRONG, routing_eval.assemble_context(_record("p")))]
 
 
 # ---------------------------------------------------------------- 分化 + 正确率

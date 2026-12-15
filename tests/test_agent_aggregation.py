@@ -162,9 +162,10 @@ def test_composite_run_splits_parallel_proposers_then_aggregator():
     selector = InstanceSelector(registry, profiles={COMPOSITE: profile})
     agent = Agent(selector, channel, FakeExecutor())
 
-    output, latency = agent.run([COMPOSITE], CTX)
+    selection, (output, latency) = agent.run([COMPOSITE], CTX)
 
     # k 个 proposer 都被调（并行），返回 aggregator 综合结果。
+    assert selection.is_composite is True
     assert output == "synthesized"
     assert channel.proposer_calls() == {"device-a", "device-b"}
     # aggregator 只调一次，拿到嵌入 k 份回答的 MoA 提示词。
@@ -201,7 +202,7 @@ def test_composite_run_failover_when_proposer_fails():
     selector = InstanceSelector(registry, profiles={COMPOSITE: profile})
     agent = Agent(selector, channel, FakeExecutor())
 
-    output, _ = agent.run([COMPOSITE], CTX)
+    _, (output, _) = agent.run([COMPOSITE], CTX)
 
     assert output == "synth-2"
     # 第一组 a1 被尝试过（失败）；两组的 proposer 都被调过。
@@ -233,7 +234,7 @@ def test_composite_run_failover_when_aggregator_fails():
     selector = InstanceSelector(registry, profiles={COMPOSITE: profile})
     agent = Agent(selector, channel, FakeExecutor())
 
-    output, _ = agent.run([COMPOSITE], CTX)
+    _, (output, _) = agent.run([COMPOSITE], CTX)
 
     assert output == "synth-2"
     # 第一组 aggregator c1 被尝试过（失败）→ 整组回退 → 第二组 aggregator c2 成功。
@@ -283,6 +284,6 @@ def test_composite_run_aggregator_output_passthrough_as_text():
     )
     agent = Agent(InstanceSelector(registry, profiles={COMPOSITE: profile}), channel, FakeExecutor())
 
-    output, _ = agent.run([COMPOSITE], CTX)
+    _, (output, _) = agent.run([COMPOSITE], CTX)
 
     assert output == "最终纯文本回答"

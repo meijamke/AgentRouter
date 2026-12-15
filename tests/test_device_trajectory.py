@@ -19,7 +19,7 @@ from pathlib import Path
 import routing_eval
 import device_trajectory
 from agent import InstanceSelector
-from device_env import DEVICE_MODELS, StaticDeviceRegistry
+from device_env import DEVICE_MODELS, ModelExecutionError, StaticDeviceRegistry
 from device_trajectory import (
     DeviceCollectionSummary,
     DeviceTrajectoryCollector,
@@ -215,6 +215,90 @@ def test_collect_step_observe_all_records_all_candidates(tmp_path: Path):
     assert set(step.observations) == set(TIERS)
     assert len(calls) == 3
     assert all(o.success is True for o in step.observations.values())
+
+
+# ---------------------------------------------------------------- 兜底错标回归（C1）
+
+def test_collect_step_backfills_actual_selection_after_failover(tmp_path: Path, monkeypatch):
+    """换机兜底：首选设备调用失败 → 换机到次选；记录的选中项 = 实际执行的次选。"""
+    monkeypatch.setattr(
+        device_trajectory.routing_eval,
+        "score_models",
+        lambda model, record, skill_profile, prev_correct=None, model_ids=None: (
+            [STRONG, MEDIUM, WEAK],
+            {STRONG: 0.9, MEDIUM: 0.5, WEAK: 0.1},
+        ),
+    )
+    calls: list[tuple[str, str, str]] = []
+
+    class _FailingStrongChannel:
+        def call(self, device_id: str, model_id: str, ctx):
+            calls.append((device_id, model_id, ctx))
+            if device_id == "device-strong":
+                raise ModelExecutionError(model_id, "timeout", 45000.0, "boom")
+            return ("medium-out", 9.0)
+
+    class _NoCloud:
+        def execute(self, model_id: str, ctx):
+            raise AssertionError("换机命中 MEDIUM，不该上云")
+
+    model = ScoreNet()
+    store = DeviceTrajectoryStore(tmp_path / "t.jsonl")
+    collector = DeviceTrajectoryCollector(
+        model, {}, InstanceSelector(StaticDeviceRegistry()), _FailingStrongChannel(),
+        _NoCloud(), store, judge=lambda rec, out: out == "medium-out",
+    )
+
+    step = collector.collect_step(_record("p1"))
+
+    # 记录的选择 = 实际执行（换机后的 MEDIUM / device-medium），而非首次预选的 STRONG。
+    assert step.selected_model_id == MEDIUM
+    assert step.selected_device_id == "device-medium"
+    assert step.is_cloud is False
+    assert step.output == "medium-out"
+    assert [d for d, _, _ in calls] == ["device-strong", "device-medium"]
+    assert step.observations[MEDIUM].success is True
+
+
+def test_collect_step_backfills_cloud_selection_when_local_exhausted(tmp_path: Path, monkeypatch):
+    """上云兜底：本地候选全部失败 → 上云；记录 is_cloud=True + 选中模型 = router 首选。"""
+    monkeypatch.setattr(
+        device_trajectory.routing_eval,
+        "score_models",
+        lambda model, record, skill_profile, prev_correct=None, model_ids=None: (
+            [STRONG, MEDIUM, WEAK],
+            {STRONG: 0.9, MEDIUM: 0.5, WEAK: 0.1},
+        ),
+    )
+
+    class _BoomChannel:
+        def call(self, device_id: str, model_id: str, ctx):
+            raise ModelExecutionError(model_id, "timeout", 45000.0, "boom")
+
+    class _CloudExecutor:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def execute(self, model_id: str, ctx):
+            self.calls.append((model_id, ctx))
+            return ("cloud-out", 3.0)
+
+    executor = _CloudExecutor()
+    model = ScoreNet()
+    store = DeviceTrajectoryStore(tmp_path / "t.jsonl")
+    collector = DeviceTrajectoryCollector(
+        model, {}, InstanceSelector(StaticDeviceRegistry()), _BoomChannel(), executor, store,
+        judge=lambda rec, out: out == "cloud-out",
+    )
+
+    step = collector.collect_step(_record("p1"))
+
+    assert step.is_cloud is True
+    assert step.selected_model_id == STRONG  # 上云执行 router 首选画像
+    assert step.selected_device_id is None
+    assert step.output == "cloud-out"
+    assert step.observations[STRONG].success is True
+    assert executor.calls == [(STRONG, routing_eval.assemble_context(_record("p1")))]
 
 
 # ---------------------------------------------------------------- 多步批量采集

@@ -307,13 +307,16 @@ class DeviceTrajectoryCollector:
         执行走注入的 channel/executor（真实端侧）；若本地候选耗尽，:class:`agent.Agent`
         上云兜底（executor 用 router 首选画像）。执行抛异常在 agent 内部换机/上云消化；
         最终 executor/channel 也失败的异常原样上抛，本步不落盘，供上层重试。
+
+        ``selected_model_id / selected_device_id / is_cloud`` 用 :meth:`Agent.run`
+        返回的**实际执行** Selection 回填（换机/上云兜底后），不预选记录，避免
+        把「实际执行的模型/设备」错记成首次候选（C1）。
         """
         ranked, scores = routing_eval.score_models(
             self._model, record, self._skill_profile, prev_correct=prev_correct, model_ids=self._model_ids
         )
         ctx: Context = routing_eval.assemble_context(record)
-        selection = self._selector.select(ranked, ctx)
-        output, latency_ms = Agent(self._selector, self._channel, self._executor).run(ranked, ctx)
+        selection, (output, latency_ms) = Agent(self._selector, self._channel, self._executor).run(ranked, ctx)
 
         executable = ranked[0] if selection.is_cloud and ranked else selection.model_id
         executed_device = selection.device_id

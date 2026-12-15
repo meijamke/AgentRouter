@@ -57,7 +57,7 @@ def main() -> int:
     selected_device = selection.device_id
     assert selected_device is not None
     try:
-        output, latency_ms = agent.run(ranked, _CTX)
+        _, (output, latency_ms) = agent.run(ranked, _CTX)
         local_model = EDGE_DEVICE_MODELS[selected_device]
         print(
             f"[ok] 端侧路由: {selected_device} 经星闪直连，本地 {local_model} 真实推理"
