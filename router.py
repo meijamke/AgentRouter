@@ -37,6 +37,13 @@ LAMBDA_DEFAULT = 1.0
 LAMBDA_MIN = 0.25
 LAMBDA_MAX = 4.0
 
+# 复合路由的 λ 偏好（工单 M3.5-④）：质量优先 = accurate 下界（w_q 高 / w_d 低 → 复合档
+# top-1）；延迟优先 = faster 上界（回落 single strong/medium）。默认取延迟优先（默认不走
+# MoA）。普通单模型路由仍用 LAMBDA_DEFAULT=1.0（M2 §2.4「首轮不做偏好识别」）不受影响。
+LAMBDA_QUALITY = LAMBDA_MIN  # 0.25
+LAMBDA_LATENCY = LAMBDA_MAX  # 4.0
+COMPOSITE_LAMBDA_DEFAULT = LAMBDA_LATENCY  # 默认延迟优先（默认不走 MoA）
+
 # 画像特征归一化参考。
 _TPS_REF = 1000.0  # token/s ÷1000 → [0,1]（当前实测 input_tps 约 467~550）
 _PARAM_REF = 1000.0  # log10(param_b+1)/log10(1000) → [0,1]

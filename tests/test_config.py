@@ -7,7 +7,7 @@ import json
 import pytest
 
 from config import ENDPOINTS, MODEL_PROFILES, MODEL_TIERS, Secrets, load_secrets
-from config import MOA_COOP_GAIN_OFFSET, MOA_ID, MOA_SPEED
+from config import MOA_COOP_GAIN_OFFSET, MOA_ID, MOA_INPUT_TPS, MOA_OUTPUT_TPS
 from schema import KIND_COMPOSITE, ModelProfile
 
 
@@ -81,16 +81,17 @@ def test_composite_profile_moa_strong_medium_weak():
     # 聚合后能力 = 协作增益 offset 占位（每 skill 一个常量，后续真机校准）。
     assert set(moa.capability) == {"code", "tool", "retrieval", "summary", "skill"}
     assert all(v == MOA_COOP_GAIN_OFFSET for v in moa.capability.values())
-    # 合成速度 = 占位常量，慢于 single（strong output_tps=150）。
-    assert moa.speed == MOA_SPEED
+    # 合成速度 = 输出速度占位（速度连续映射：strong 输出速度 / 2），慢于 single。
+    assert moa.speed == MOA_OUTPUT_TPS
     assert moa.speed < MODEL_TIERS["strong"].output_tps
-    # 虚拟画像：无单一 API 模型 / endpoint，无单设备内存。
+    # 虚拟画像：无单一 API 模型 / endpoint；param_b 用聚合者档位（落在训练分布）。
     assert moa.api_model == ""
     assert moa.endpoint == ""
-    assert moa.param_b == 0.0
-    # 路由所需字段已填合成占位，可当普通画像进 score 前向。
-    assert moa.input_tps == MOA_SPEED
-    assert moa.output_tps == MOA_SPEED
+    assert moa.param_b == MODEL_TIERS["strong"].param_b
+    # 路由字段走速度连续映射：输入速度 = 聚合者输入速度，输出速度 = strong / 2。
+    assert moa.input_tps == MOA_INPUT_TPS
+    assert moa.input_tps == MODEL_TIERS["strong"].input_tps
+    assert moa.output_tps == MOA_OUTPUT_TPS
     assert moa.skills == moa.capability
 
 

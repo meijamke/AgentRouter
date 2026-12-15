@@ -284,6 +284,56 @@ def train_score_net(
     return model
 
 
+# ---------------------------------------------------------------- λ 条件化训练（M3.5-④）
+
+# λ 条件化训练采样的 λ 集合：同一批 3 单模型数据按多个 λ 建样本，使 score 网络第 17 维 λ
+# 学到「低 λ 质量优先 / 高 λ 延迟优先」的排序响应（换偏好免重训，§2.4）。不新增数据、
+# 不改网络结构、不训复合画像（复合画像由能力内插进入路由，见 routing_eval）。
+LAMBDA_CONDITIONED_VALUES: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0)
+
+
+def build_lambda_conditioned_queries(
+    answer_table: AnswerTable,
+    records: Mapping[str, dict],
+    skill_profile: Mapping[str, Mapping[str, float]],
+    w_q: float = W_Q,
+    w_d: float = W_D,
+    lambdas: Sequence[float] = LAMBDA_CONDITIONED_VALUES,
+) -> list[Query]:
+    """把同一批数据按多个 λ 值各建一遍排序样本（λ 作为 score 网络第 17 维输入）。
+
+    每个 prefix 在多个 λ 下重复出现，但 V 的时延惩罚随 λ 变化（:func:`compute_group_values`），
+    特征向量的第 17 维也写对应 λ——让网络学到 λ 对排序的作用。
+    """
+    queries: list[Query] = []
+    for lam in lambdas:
+        queries.extend(
+            build_queries(answer_table, records, skill_profile, w_q=w_q, w_d=w_d, lam=lam)
+        )
+    return queries
+
+
+def train_lambda_conditioned_score_net(
+    answer_table: AnswerTable,
+    records: Mapping[str, dict],
+    skill_profile: Mapping[str, Mapping[str, float]],
+    *,
+    lambdas: Sequence[float] = LAMBDA_CONDITIONED_VALUES,
+    epochs: int = 200,
+    lr: float = 0.05,
+    seed: int = 0,
+) -> ScoreNet:
+    """训一个 λ 条件化的 score 网络（复用 :func:`build_queries` / :func:`train_score_net`）。
+
+    与 :func:`train_score_net` 的唯一区别：用 :func:`build_lambda_conditioned_queries`
+    在多个 λ 下建样本，使第 17 维 λ 真正参与学习。
+    """
+    queries = build_lambda_conditioned_queries(
+        answer_table, records, skill_profile, lambdas=lambdas
+    )
+    return train_score_net(queries, epochs=epochs, lr=lr, seed=seed)
+
+
 # ---------------------------------------------------------------- 评测
 
 def predict_order(model: ScoreNet, query: Query) -> list[str]:
