@@ -24,4 +24,3 @@
   → 实例选择层查 DeviceRegistry → 可用性过滤 + 折扣排序 → 选 (模型id, 设备id)
   → agent 调模型 → response → 工具循环 / 停
 ```
-<!-- ticket-loop-ok-3 -->
