@@ -2,6 +2,16 @@
 
 四设备（手表 / 手机 / 平板 / PC）+ 云可互相发现感知场景下的模型路由方案，核心是 **learning to rank 监督排序 + 实例选择层三层分工**。
 
+## 架构总览
+
+**三层分工**（路由器排模型 → 实例选择层排设备 → agent 执行）：
+
+![AgentRouter 三层分工架构](diagrams/architecture-v25-overview.png)
+
+**部署形态**（端侧 score 前向 + 实例选择层 + agent 执行；云侧离线训练 / 画像 / 更新下发）：
+
+![AgentRouter 部署形态](diagrams/architecture-v25-deploy.png)
+
 ## 核心文档
 
 - **[四设备模型路由·基于直接RL的架构方案.md](docs/四设备模型路由·基于直接RL的架构方案.md)** —— **架构方案 v26**（learning to rank + 实例选择层三层分工，总纲）
