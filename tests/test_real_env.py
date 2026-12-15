@@ -142,7 +142,7 @@ def test_agent_runs_edge_route_over_mesh_with_profile_reconcile():
     _, agent = wire_edge_agent(local, edge_executor=fallback)
 
     ranked = list(EDGE_DEVICE_PROFILES.values())  # 弱 → 中 → 强（router 输出画像 id）
-    output, latency = agent.run(ranked, "edge route ctx")
+    _, (output, latency) = agent.run(ranked, "edge route ctx")
 
     # 命中 top 画像（弱）部署的 device-weak，星闪直连到对端执行；未上云兜底。
     assert output == "out:weak"
@@ -166,7 +166,7 @@ def test_agent_falls_back_to_local_edge_executor_when_no_peer_deploys_profile():
     _, agent = wire_edge_agent(local, edge_executor=fallback)
 
     # 没有任何邻居部署该画像 → 本地候选耗尽 → 上云兜底（本地端侧推理降档）。
-    output, _ = agent.run(["model:absent:v1"], "fallback ctx")
+    _, (output, _) = agent.run(["model:absent:v1"], "fallback ctx")
 
     assert output == "out:fallback"
     # 上云兜底同样经 reconcile：画像 id 映射回本地设备绑定的本地模型名。

@@ -87,7 +87,7 @@ def main() -> None:
     selector = InstanceSelector(_build_registry(), profiles=config.MODEL_PROFILES)
     agent = Agent(selector, SmokeChannel(DEVICE_TO_MODEL, executor), executor)
 
-    output, latency = agent.run([config.MOA_ID], query)
+    _, (output, latency) = agent.run([config.MOA_ID], query)
     print(f"[复合调用完成] 总延迟 {latency:.0f}ms（3 proposer 并行 + 1 aggregator）")
     print("=" * 60)
     print(output)
