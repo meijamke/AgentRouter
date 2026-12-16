@@ -38,6 +38,7 @@ from openai import APITimeoutError, OpenAI
 
 import config
 from answer_table import AnswerEntry, AnswerTable, new_answer_table
+from storage import iter_jsonl
 
 # 环境变量：覆盖 runs.jsonl 的默认落盘路径（仓库外，不进 git）。
 RUNS_ENV = "AGENTROUTER_RUNS_PATH"
@@ -266,18 +267,8 @@ def _run_line(prefix_id: str, model_id: str, result: ApiResult, profile) -> dict
 
 
 def iter_run_records(runs_path: Path | str) -> list[dict[str, Any]]:
-    """按文件顺序读取 runs.jsonl 全部记录（缺失文件视为空）。"""
-    path = Path(runs_path)
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            records.append(json.loads(line))
-    return records
+    """按文件顺序读取 runs.jsonl 全部记录（缺失文件视为空；半写/非法行跳过）。"""
+    return iter_jsonl(runs_path)
 
 
 def load_run_map(runs_path: Path | str) -> dict[tuple[str, str], dict[str, Any]]:

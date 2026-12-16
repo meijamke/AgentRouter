@@ -33,6 +33,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import config
 from scoring_pipeline import ApiClient, OpenAIApiClient
+from storage import iter_jsonl
 
 # 环境变量：覆盖 progress.jsonl 的默认落盘路径（仓库外，不进 git）。
 PROGRESS_ENV = "AGENTROUTER_PROGRESS_PATH"
@@ -288,18 +289,8 @@ def judgment_to_dict(query_id: str, model_id: str, judgment: ProgressJudgment) -
 
 
 def iter_progress_records(progress_path: Path | str) -> list[dict[str, Any]]:
-    """按文件顺序读取 progress.jsonl 全部记录（缺失文件视为空）。"""
-    path = Path(progress_path)
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            records.append(json.loads(line))
-    return records
+    """按文件顺序读取 progress.jsonl 全部记录（缺失文件视为空；半写/非法行跳过）。"""
+    return iter_jsonl(progress_path)
 
 
 def load_progress_map(progress_path: Path | str) -> dict[tuple[str, str], dict[str, Any]]:
