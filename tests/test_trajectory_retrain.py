@@ -13,8 +13,10 @@
 
 from __future__ import annotations
 
+import pytest
 import routing_eval
 import torch
+import trajectory_retrain
 from answer_table import AnswerEntry
 from device_trajectory import DeviceTrajectoryStep, StepObservation
 from router import ScoreNet
@@ -24,6 +26,7 @@ from trajectory_retrain import (
     dataset_from_steps,
     evaluate_on_steps,
     retrain_from_steps,
+    retrained_beats_baseline,
     steps_to_answer_table,
     steps_to_records,
 )
@@ -134,6 +137,34 @@ def test_retrain_from_steps_reuses_train():
     assert skill_profile.get(WEAK, {}).get("summary") == 0.0
 
 
+def test_retrain_from_steps_empty_queries_raises():
+    """空样本：无可训排序样本时显式报可诊断 ValueError，而非 torch.cat([]) 的 RuntimeError。"""
+    with pytest.raises(ValueError, match="训练样本"):
+        retrain_from_steps([])
+
+
+def test_retrain_from_steps_all_none_correct_raises():
+    """success 全为 None（未接 judge）→ build_queries 丢弃全部 → 同样显式报可诊断错误。"""
+    steps = [
+        DeviceTrajectoryStep(
+            instance_id=f"inst{i}",
+            step_index=0,
+            benchmark="qmsum",
+            context="user: c",
+            ranked=TIERS,
+            scores={WEAK: 0.1, MEDIUM: 0.5, STRONG: 0.9},
+            selected_model_id=STRONG,
+            selected_device_id="d",
+            is_cloud=False,
+            output="out",
+            observations={m: StepObservation(success=None) for m in TIERS},
+        )
+        for i in range(3)
+    ]
+    with pytest.raises(ValueError, match="训练样本"):
+        retrain_from_steps(steps)
+
+
 # ---------------------------------------------------------------- 对照（重训 vs M1 基线）
 
 
@@ -165,3 +196,38 @@ def test_evaluate_on_steps_returns_ndcg_and_routing():
     assert result.n_queries == 10
     assert 0.0 <= result.ndcg_mean <= 1.0
     assert result.strong_correct_rate == 1.0  # strong 全对
+
+
+# ---------------------------------------------------------------- --save 退化门
+
+
+def test_save_gate_rejects_degradation():
+    """--save 退化门：多种子均值重训 NDCG 必须严格优于基线才放行，否则拒绝保存。"""
+    assert retrained_beats_baseline(0.85, 0.80) is True          # 优于：放行
+    assert retrained_beats_baseline(0.80, 0.85) is False         # 退化：拒绝
+    assert retrained_beats_baseline(0.80, 0.80) is False         # 打平：严格优于才放行
+    assert retrained_beats_baseline(0.80 + 5e-10, 0.80) is False  # 容差内：拒绝
+
+
+def test_main_save_refuses_on_degradation(monkeypatch, tmp_path):
+    """退化时 main() 拒绝写 saved 文件并返回非零（退化门接线到 --save）。"""
+    steps = [_step(f"inst{i}") for i in range(10)]
+    monkeypatch.setattr(trajectory_retrain, "load_device_trajectories", lambda path=None: steps)
+    monkeypatch.setattr(trajectory_retrain, "_load_or_train_baseline", lambda args: ScoreNet())
+    monkeypatch.setattr(
+        trajectory_retrain,
+        "compare_retrained_vs_baseline",
+        lambda retrained, baseline, eval_steps, skill_profile, **kw: ComparisonResult(
+            n_eval_queries=3,
+            retrained_ndcg=0.70,
+            baseline_ndcg=0.90,
+            retrained_routed_correct=0.5,
+            baseline_routed_correct=0.9,
+        ),
+    )
+
+    save_path = tmp_path / "retrained.pt"
+    rc = trajectory_retrain.main(["--seeds", "0,1", "--epochs", "20", "--save", str(save_path)])
+
+    assert rc == 1
+    assert not save_path.exists()
