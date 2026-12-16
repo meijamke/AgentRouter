@@ -227,6 +227,59 @@ def test_compute_ood_metrics_excludes_incomplete_records():
     assert metrics.random_rate is None
 
 
+def test_compute_ood_metrics_requires_three_tiers_for_random_baseline():
+    # code-review M6：三档不齐（任一档 null）的记录不参与随机基线（也不进 comparable），
+    # 计数记入 n_incomplete_candidates；三档齐的记录照常参与。随机期望固定按三档均分，
+    # 不再把未采档位剔出分母（否则单候选会退化成 0/1 确定性分布）。
+    records = [
+        ood_eval.normalize_record(
+            _record_row(record_id="r1", edge_executable=True, routed_outcome=True,
+                        strong_outcome=True,
+                        candidate_outcomes={"weak": False, "medium": True, "strong": True})
+        ),
+        # 只采 strong 一档 → 三档不齐，剔除（旧口径会算成 1.0 确定性分布）。
+        ood_eval.normalize_record(
+            _record_row(record_id="r2", edge_executable=True, routed_outcome=True,
+                        strong_outcome=True,
+                        candidate_outcomes={"strong": True})
+        ),
+        # 只采 weak/medium 两档 → 三档不齐，剔除。
+        ood_eval.normalize_record(
+            _record_row(record_id="r3", edge_executable=True, routed_outcome=True,
+                        strong_outcome=True,
+                        candidate_outcomes={"weak": False, "medium": False})
+        ),
+    ]
+    metrics = ood_eval.compute_ood_metrics(records)
+    assert metrics.n_comparable == 1  # 只有 r1 三档齐
+    assert metrics.n_incomplete_candidates == 2  # r2/r3 三档不齐被剔除
+    assert metrics.random_rate == pytest.approx(2 / 3)  # 只算 r1，不含 r2/r3
+    assert metrics.routed_rate == pytest.approx(1.0)
+    assert metrics.strong_rate == pytest.approx(1.0)
+    assert metrics.delta_vs_random == pytest.approx(1.0 - 2 / 3)
+    # 只有一条三档齐记录，样本不足以确立显著性 → 保守不判「显著优于随机」。
+    assert not metrics.better_than_random
+
+
+def test_better_than_random_requires_minimum_sample():
+    # 单条三档齐记录：三档全错 → 随机基线概率 0、路由对。若无样本下限，
+    # random_p = P(S>=1) = 0 < α 会误判「显著优于随机」；收紧后应保守判 False。
+    records = [
+        ood_eval.normalize_record(
+            _record_row(record_id="r0", edge_executable=True, routed_outcome=True,
+                        strong_outcome=True,
+                        candidate_outcomes={"weak": False, "medium": False, "strong": False})
+        ),
+    ]
+    metrics = ood_eval.compute_ood_metrics(records)
+    assert metrics.n_comparable == 1
+    assert metrics.random_rate == pytest.approx(0.0)
+    assert metrics.random_p == pytest.approx(0.0)
+    assert metrics.delta_vs_random == pytest.approx(1.0)
+    # 样本不足（< MIN_RANDOM_RECORDS）→ 不判显著。
+    assert not metrics.better_than_random
+
+
 # ---------------------------------------------------------------- 显著性检验
 
 
