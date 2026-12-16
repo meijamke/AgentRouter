@@ -269,7 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     steps = load_device_trajectories(args.trajectories)
     if not steps:
-        print("设备轨迹为空；请先在设备上跑 python -m device_trajectory 采集轨迹。")
+        print("设备轨迹为空；请先在设备上跑 python -m device_trajectory --judge 采集轨迹。")
         return 0
 
     seeds = [int(s) for s in args.seeds.split(",") if s.strip() != ""]
