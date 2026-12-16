@@ -1,4 +1,4 @@
-﻿__pycache__/
+__pycache__/
 *.pyc
 *.pyo
 .venv/
@@ -14,3 +14,4 @@ policy_tmp.pt
 policy_il.pt
 policy_rl.pt
 il_labels.json
+_m3_local_testing/
