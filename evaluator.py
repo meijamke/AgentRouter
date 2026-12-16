@@ -51,6 +51,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import config
 from answer_table import AnswerEntry, AnswerTable
+from storage import iter_jsonl
 from scoring_pipeline import (
     OpenAIApiClient,
     build_answer_table,
@@ -334,18 +335,8 @@ def _verdict_line(
 
 
 def iter_verdict_records(verdicts_path: Path | str) -> list[dict[str, Any]]:
-    """按文件顺序读取 verdicts.jsonl 全部记录（缺失文件视为空）。"""
-    path = Path(verdicts_path)
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            records.append(json.loads(line))
-    return records
+    """按文件顺序读取 verdicts.jsonl 全部记录（缺失文件视为空；半写/非法行跳过）。"""
+    return iter_jsonl(verdicts_path)
 
 
 def load_verdict_map(verdicts_path: Path | str) -> dict[tuple[str, str], dict[str, Any]]:

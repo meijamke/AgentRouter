@@ -267,3 +267,16 @@ def test_default_scoring_model_ids_excludes_composite():
 
 def test_load_run_map_missing_file_returns_empty(tmp_path: Path):
     assert load_run_map(tmp_path / "nope.jsonl") == {}
+
+
+def test_load_run_map_skips_half_written_trailing_line(tmp_path: Path):
+    # 进程写一行写到一半被 kill 留下的半写行：续跑读入不崩，已完成的记录保留。
+    runs = tmp_path / "runs.jsonl"
+    runs.write_text(
+        '{"prefix_id": "case_0", "model_id": "m1", "status": "ok"}\n'
+        '{"prefix_id": "case_1", "model_id": "m1", "statu',  # 半写行
+        encoding="utf-8",
+    )
+    latest = load_run_map(runs)
+    assert set(latest) == {("case_0", "m1")}
+    assert latest[("case_0", "m1")]["status"] == "ok"

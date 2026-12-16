@@ -351,3 +351,16 @@ def test_credit_trajectories_limit_takes_first_n(tmp_path: Path):
     assert summary.trajectories == 2
     assert summary.credited == 2
     assert len(client.calls) == 2
+
+
+def test_load_credit_map_skips_half_written_trailing_line(tmp_path: Path):
+    # 半写行读入不崩，已标记录保留 → 断点续标不失效。
+    credit = tmp_path / "credit.jsonl"
+    credit.write_text(
+        '{"query_id": "p1", "model_id": "m1", "credits": [1.0]}\n'
+        '{"query_id": "p2", "model_id": "m1", "credit',  # 半写行
+        encoding="utf-8",
+    )
+    latest = self_credit.load_credit_map(credit)
+    assert set(latest) == {("p1", "m1")}
+    assert latest[("p1", "m1")]["credits"] == [1.0]

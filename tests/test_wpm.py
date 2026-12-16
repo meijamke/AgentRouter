@@ -293,3 +293,16 @@ def test_judge_trajectories_limit_takes_first_n(tmp_path: Path):
     assert summary.trajectories == 2
     assert summary.judged == 2
     assert len(client.calls) == 2
+
+
+def test_load_progress_map_skips_half_written_trailing_line(tmp_path: Path):
+    # 半写行读入不崩，已判记录保留 → 断点续判不失效。
+    progress = tmp_path / "progress.jsonl"
+    progress.write_text(
+        '{"query_id": "p1", "model_id": "m1", "signal": "progressed"}\n'
+        '{"query_id": "p2", "model_id": "m1", "signa',  # 半写行
+        encoding="utf-8",
+    )
+    latest = wpm.load_progress_map(progress)
+    assert set(latest) == {("p1", "m1")}
+    assert latest[("p1", "m1")]["signal"] == "progressed"

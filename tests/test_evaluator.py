@@ -232,3 +232,16 @@ def test_answer_table_keeps_none_without_verdict():
         [],  # 无判定
     )
     assert table["case_0"]["model:qwen2.5-7b:v1"].correct is None
+
+
+def test_load_verdict_map_skips_half_written_trailing_line(tmp_path: Path):
+    # 半写行读入不崩，已判记录保留 → 断点续判不失效。
+    verdicts = tmp_path / "verdicts.jsonl"
+    verdicts.write_text(
+        '{"prefix_id": "case_0", "model_id": "m1", "correct": true}\n'
+        '{"prefix_id": "case_1", "model_id": "m1", "correc',  # 半写行
+        encoding="utf-8",
+    )
+    latest = load_verdict_map(verdicts)
+    assert set(latest) == {("case_0", "m1")}
+    assert latest[("case_0", "m1")]["correct"] is True
