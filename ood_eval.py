@@ -42,7 +42,8 @@ operator 在设备上跑，本模块不调真实 API、不伪造结果）：
   端侧不能执行则其自然上云兜底结果）。
 - ``candidate_outcomes``：随机基线——三档端侧候选**各自**跑这条任务的结果（null=未采）。
   随机基线 = 对每条评测记录在 weak/medium/strong 里均匀随机挑一档去跑（无上云兜底）的
-  期望正确率；路由带了「正确上云」语义，应显著优于它。
+  期望正确率；路由带了「正确上云」语义，应显著优于它。**三档未采齐（任一档为 null）的
+  记录不参与随机基线**（缺档会把期望退化成确定性分布，显著性虚高/虚低）。
 
 用法：
 
@@ -77,6 +78,10 @@ TIERS: tuple[str, ...] = ("weak", "medium", "strong")
 
 # 显著性阈值（「显著优于随机」的默认 α）。
 DEFAULT_ALPHA = 0.05
+
+# 「显著优于随机」判定所需的最少三档齐记录数（code-review M6：单条/过少样本无法确立
+# Poisson-binomial 显著性，会虚高；低于此数只报「证据不足」，不判「显著优于随机」）。
+MIN_RANDOM_RECORDS = 2
 
 
 # ---------------------------------------------------------------- correct 判定规则（M3-⑧）
@@ -226,6 +231,8 @@ class OodMetrics:
     n_cloud_boundary: int                   # 上云边界场景条数（端侧不可执行）
     # 正确率（均在同一 comparable 子集上计算，保证三口径可公平对比）
     n_comparable: int
+    # 有效correct+强基线齐、但三档候选未采齐而被随机基线剔除的记录数（口径样本数差异）。
+    n_incomplete_candidates: int
     routed_rate: float | None               # 路由管线有效正确率
     strong_rate: float | None               # 全用最强基线的正确率
     random_rate: float | None               # 随机基线期望正确率
@@ -250,10 +257,15 @@ class OodMetrics:
 
     @property
     def better_than_random(self) -> bool:
-        """显著优于随机：精确检验 p < α 且 delta > 0。"""
+        """显著优于随机：三档齐样本数足够、精确检验 p < α 且 Δ > 0。
+
+        ``n_comparable < MIN_RANDOM_RECORDS`` 时样本不足，判 False（保守，避免单条
+        /过少样本的 Poisson-binomial 显著性虚高——code-review M6）。
+        """
         return (
             self.random_p is not None
             and self.delta_vs_random is not None
+            and self.n_comparable >= MIN_RANDOM_RECORDS
             and self.random_p < DEFAULT_ALPHA
             and self.delta_vs_random > 1e-9
         )
@@ -268,12 +280,23 @@ def _mean_optional_floats(values: Iterable[float | None]) -> float | None:
     return _mean(xs)
 
 
+def _has_complete_candidates(record: OodRunRecord) -> bool:
+    """三档候选（weak/medium/strong）是否**全部**非 null（随机基线可算的充分条件）。
+
+    code-review M6：随机基线口径 = 三档里均匀随机挑一档的期望正确率，缺任一档都会把
+    期望退化成确定性分布；只有三档齐的记录才参与随机基线。
+    """
+    return all(record.candidate_outcomes.get(tier) is not None for tier in TIERS)
+
+
 def compute_ood_metrics(records: Sequence[OodRunRecord]) -> OodMetrics:
     """在 operator 采数上算全部 OOD 指标 + 显著性（纯函数，无网络无 RNG）。
 
     三个正确率口径在**同一 comparable 子集**上计算：该子集 = 记录满足
-    ``effective_correct`` 非 None、``strong_outcome`` 非 None、以及至少一个
-    ``candidate_outcomes`` 非 None（随机基线可算）。
+    ``effective_correct`` 非 None、``strong_outcome`` 非 None、且三档候选
+    ``candidate_outcomes``（weak/medium/strong）**全部**非 null（随机基线口径）。
+    三档不齐的记录不进 comparable，但计数记入 ``n_incomplete_candidates``，供
+    operator 观察样本数口径差异。
     """
     n_executable = sum(1 for r in records if r.edge_executable)
     n_cloud_boundary = sum(1 for r in records if not r.edge_executable)
@@ -286,9 +309,12 @@ def compute_ood_metrics(records: Sequence[OodRunRecord]) -> OodMetrics:
     )
 
     comparable: list[OodRunRecord] = []
+    n_incomplete_candidates = 0
     for r in records:
-        candidates = [v for v in r.candidate_outcomes.values() if v is not None]
-        if r.effective_correct is None or r.strong_outcome is None or not candidates:
+        if r.effective_correct is None or r.strong_outcome is None:
+            continue
+        if not _has_complete_candidates(r):
+            n_incomplete_candidates += 1
             continue
         comparable.append(r)
 
@@ -297,10 +323,10 @@ def compute_ood_metrics(records: Sequence[OodRunRecord]) -> OodMetrics:
     routed_rate = _mean([1.0 if c else 0.0 for c in routed_corrects])
     strong_rate = _mean([1.0 if c else 0.0 for c in strong_corrects])
 
-    # 随机基线：每条记录在已采候选里均匀随机挑一档的期望正确率。
+    # 随机基线：每条记录在 weak/medium/strong 里均匀随机挑一档的期望正确率。
+    # comparable 已保证三档齐，分母固定为 len(TIERS)（不再把未采档位剔出分母）。
     random_probs = [
-        sum(1.0 if v else 0.0 for v in r.candidate_outcomes.values() if v is not None)
-        / sum(1 for v in r.candidate_outcomes.values() if v is not None)
+        sum(1.0 if r.candidate_outcomes[tier] else 0.0 for tier in TIERS) / len(TIERS)
         for r in comparable
     ]
     random_rate = _mean(random_probs)
@@ -320,6 +346,7 @@ def compute_ood_metrics(records: Sequence[OodRunRecord]) -> OodMetrics:
         n_executable=n_executable,
         n_cloud_boundary=n_cloud_boundary,
         n_comparable=len(comparable),
+        n_incomplete_candidates=n_incomplete_candidates,
         routed_rate=routed_rate,
         strong_rate=strong_rate,
         random_rate=random_rate,
@@ -570,7 +597,8 @@ def _format_metrics(metrics: OodMetrics) -> str:
         f"评测记录数       : {metrics.n_records}",
         f"  端侧可执行     : {metrics.n_executable}",
         f"  上云边界场景   : {metrics.n_cloud_boundary}",
-        f"  可公平对比数   : {metrics.n_comparable}（有效correct + 强基线 + 随机候选均齐）",
+        f"  可公平对比数   : {metrics.n_comparable}（有效correct + 强基线 + 三档候选均齐）",
+        f"  三档未采齐剔除 : {metrics.n_incomplete_candidates}（有效correct+强基线齐、但 weak/medium/strong 未全采，随机基线不计）",
         "",
         f"路由正确率       : {_fmt_rate(metrics.routed_rate)}",
         f"全用最强正确率   : {_fmt_rate(metrics.strong_rate)}",
