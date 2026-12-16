@@ -21,7 +21,10 @@ M1 用 TwinRouterBench 的 prefix（云侧 agent 上下文）训练，和真实�
   :func:`real_env.wire_edge_agent`），单测注入 fake 只验控制流。
 - **断点续存**：JSONL 逐条追加，已落盘的 (instance@step) 跳过，不重复跑设备。
 
-用法（operator 在设备上跑）：``python -m device_trajectory --limit 1 --observe-all``。
+用法（operator 在设备上跑）：``python -m device_trajectory --judge --limit 1 --observe-all``。
+
+未接 judge（缺 ``--judge``）时 CLI 显式拒绝采集：judge 为 None 会让每步 ``success`` 恒
+None → :mod:`trajectory_retrain` 的 ``build_queries`` 丢弃全部样本（空正确率轨迹）。
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -195,6 +199,41 @@ def step_from_dict(data: Mapping[str, Any]) -> DeviceTrajectoryStep:
 
 # judge 签名：给定一步 record 与模型输出，判 success；None = 判不了（不猜）。
 Judge = Callable[[Mapping[str, Any], str | None], bool | None]
+
+
+def build_judge_callback(client: Any, *, judge_model_id: str | None = None) -> Judge:
+    """构造一个「本地可判」的 judge 回调，供 :class:`DeviceTrajectoryCollector` 注入。
+
+    复用 :func:`evaluator.judge_record`：mtRAG / QMSum 走官方 open-ended LLM judge
+    （需真实 client），执行型 workload（swebench / bfcl / pinchbench）走
+    :mod:`execution_agent` 本地真执行；判不了返回 ``None``（不猜），如实落 success=None。
+    """
+    import evaluator
+
+    model_id = judge_model_id or evaluator.DEFAULT_JUDGE_MODEL_ID
+
+    def judge(record: Mapping[str, Any], output: str | None) -> bool | None:
+        return evaluator.judge_record(
+            record, output or "", client=client, judge_model_id=model_id
+        ).correct
+
+    return judge
+
+
+def missing_judge_reason(judge: Judge | None) -> str | None:
+    """未接 judge 时的显式拒绝原因；已接 judge 返回 ``None``。
+
+    judge 为 None 时采集的 ``success`` 恒 None → :mod:`trajectory_retrain` 的
+    ``build_queries`` 会丢弃全部样本（空正确率轨迹），故 CLI 拒绝并提示，而非产出
+    无用的空轨迹。
+    """
+    if judge is None:
+        return (
+            "未接 judge：采集的 success 恒 None，会产出空正确率轨迹，"
+            "trajectory_retrain 的 build_queries 将丢弃全部样本。"
+            "请用 --judge 注入本地可判的 judge 回调（python -m device_trajectory --judge ...）。"
+        )
+    return None
 
 
 # ---------------------------------------------------------------- 落盘存储
@@ -461,11 +500,35 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0, help="score 网络训练随机种子。")
     parser.add_argument("--observe-all", action="store_true", help="采集其余候选档，凑齐 answer_table[prefix][model_id]（训练数据集必需）。")
     parser.add_argument("--no-resume", action="store_true", help="无视已落盘轨迹，从头重采（会重复跑设备）。")
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="注入本地可判的 judge 回调（evaluator.judge_record + 真实 API），判定每步 success；"
+        "未接 judge 时拒绝采集（success 恒 None → 重训丢弃全部样本）。",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+
+    # judge 接线：--judge 注入本地可判的 judge 回调（真实 API 判 success）；不接则显式
+    # 拒绝采集，避免 success 恒 None → trajectory_retrain 丢弃全部样本（空正确率轨迹）。
+    judge: Judge | None = None
+    if args.judge:
+        import config as _config
+        import evaluator
+        from scoring_pipeline import OpenAIApiClient
+
+        client = OpenAIApiClient(
+            _config.load_secrets(), timeout=evaluator.DEFAULT_JUDGE_TIMEOUT_S
+        )
+        judge = build_judge_callback(client)
+
+    reason = missing_judge_reason(judge)
+    if reason is not None:
+        print(reason, file=sys.stderr)
+        return 1
 
     # 延迟 import：CLI 才需要数据加载 + 真机接线 + 训练，库/单测用法不碰这些。
     import skill_eval
@@ -523,6 +586,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         channel,
         executor,
         store,
+        judge=judge,
         observe_all=args.observe_all,
         candidate_devices=invert_device_profiles(EDGE_DEVICE_PROFILES),
     )

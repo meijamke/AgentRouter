@@ -26,8 +26,10 @@ from device_trajectory import (
     DeviceTrajectoryStep,
     DeviceTrajectoryStore,
     StepObservation,
+    build_judge_callback,
     collect_device_trajectories,
     estimate_tokens,
+    missing_judge_reason,
     observation_from_dict,
     observation_to_dict,
     step_from_dict,
@@ -35,6 +37,7 @@ from device_trajectory import (
     step_prefix_id,
 )
 from router import ScoreNet
+from scoring_pipeline import ApiResult
 
 WEAK = routing_eval.WEAK_ID
 MEDIUM = routing_eval.MEDIUM_ID
@@ -356,3 +359,43 @@ def test_collect_device_trajectories_limit_takes_first_n(tmp_path: Path):
     assert len(calls) == 2
     assert isinstance(summary, DeviceCollectionSummary)
     assert summary.trajectories_path.endswith("t.jsonl")
+
+
+# ---------------------------------------------------------------- judge 接线 + 未接 judge 拒绝
+
+
+class _FakeJudgeClient:
+    """mock judge 模型：按预设 raw_output 回传 ApiResult（只验回调控制流，不伪造验收数据）。"""
+
+    def __init__(self, raw: str = "", status: str = "ok") -> None:
+        self.raw = raw
+        self.status = status
+
+    def complete(self, model_id, messages):
+        return ApiResult(status=self.status, raw_output=self.raw)
+
+
+def test_build_judge_callback_returns_judge_verdict_correct():
+    judge = build_judge_callback(_FakeJudgeClient(raw='{"passed": true}'))
+    assert judge(_record("p1"), "answer") is True
+
+
+def test_build_judge_callback_returns_none_when_unjudgeable():
+    judge = build_judge_callback(_FakeJudgeClient(raw="not json"))
+    assert judge(_record("p1"), "answer") is None
+
+
+def test_missing_judge_reason_prompts_when_no_judge():
+    reason = missing_judge_reason(None)
+    assert reason is not None
+    assert "未接 judge" in reason
+    assert "build_queries" in reason
+
+
+def test_missing_judge_reason_none_when_judge_connected():
+    assert missing_judge_reason(lambda rec, out: True) is None
+
+
+def test_main_without_judge_refuses_with_exit_code(capsys):
+    assert device_trajectory.main([]) == 1
+    assert "未接 judge" in capsys.readouterr().err
