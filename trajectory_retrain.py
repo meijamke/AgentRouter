@@ -124,6 +124,12 @@ def retrain_from_steps(
     benchmark_of = {p: records[p].get("benchmark", "") for p in records}
     skill_profile = skill_eval.build_skill_profile(answer_table, benchmark_of)
     queries = train.build_queries(answer_table, records, skill_profile, w_q, w_d, lam)
+    if not queries:
+        # 空样本可诊断报错：否则 train_score_net([]) 会走 torch.cat([]) 抛晦涩的 RuntimeError。
+        raise ValueError(
+            "轨迹未产出可用训练样本：build_queries 为空（success 全为 None，或每个 prefix 的 "
+            "correct 非 None 候选不足 2）。请确认轨迹已用 --judge 采集并判定 success 后再重训。"
+        )
     model = train.train_score_net(queries, epochs=epochs, lr=lr, seed=seed)
     return model, queries, skill_profile
 
@@ -219,6 +225,23 @@ def compare_retrained_vs_baseline(
     )
 
 
+# --save 退化门：多种子均值重训 NDCG 必须严格优于基线才保存（容 1e-9 浮点噪声）。
+_SAVE_GATE_TOL = 1e-9
+
+
+def retrained_beats_baseline(
+    retrained_ndcg: float,
+    baseline_ndcg: float,
+    tol: float = _SAVE_GATE_TOL,
+) -> bool:
+    """--save 退化门：``retrained_ndcg > baseline_ndcg``（含 tol 容差）才放行保存。
+
+    守弱红线 3/4：在线更新会退化需回滚 + 每轮必做新 vs 旧对照。重训版必须严格优于
+    M1 TwinRouterBench 基线（多 seed 均值）才允许保存替换；否则拒绝保存并回滚到基线。
+    """
+    return retrained_ndcg > baseline_ndcg + tol
+
+
 # ---------------------------------------------------------------- CLI
 
 def _split_prefix_ids(steps: Sequence[DeviceTrajectoryStep], seed: int, train_frac: float) -> tuple[set[str], set[str]]:
@@ -308,6 +331,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"路由正确率        : 重训={r_correct:.4f}   M1={b_correct:.4f}")
 
     if args.save:
+        # 退化门：多种子均值重训 NDCG 必须严格优于 M1 基线才保存；否则拒绝保存并给回滚建议
+        # （守弱红线 3/4：在线更新会退化需回滚 + 每轮必做新 vs 旧对照）。
+        if not retrained_beats_baseline(r_ndcg, b_ndcg):
+            print(
+                f"重训模型未保存：多种子均值 NDCG 重训={r_ndcg:.4f} 未严格优于 M1={b_ndcg:.4f}"
+                f"（退化门拦下）。"
+            )
+            print(
+                "回滚建议：保持当前 M1 TwinRouterBench 基线不变，不替换线上 score 权重；"
+                "请检查轨迹采集/判定质量与训练超参后重试。"
+            )
+            return 1
         # 用第一个种子重训出的模型保存（与 train.py --save 同款口径）。
         train_ids, _ = _split_prefix_ids(steps, seeds[0], args.train_frac)
         train_steps = [s for s in steps if s.prefix_id in train_ids]
