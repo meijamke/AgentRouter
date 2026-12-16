@@ -18,11 +18,17 @@ open-ended LLM judge（已实现），三个执行型 workload 转交本模块�
 跑不动的明确返回 ``correct=None`` + 原因（缺数据 / 缺 bfcl-eval / 缺判分模型），
 **严禁 mock / 伪造 correct**（AGENTS.md 红线）。
 
-安全边界（本工单约定）：
+安全边界（本工单约定，对应 docs/code-review.md C2）：
 - 所有外部命令用 ``subprocess`` + **参数列表**执行，绝不 ``shell=True``；
 - git 只 clone/checkout **已知 pin 的 base commit**，拒绝对非完整 commit 哈希操作；
 - install 命令走严格 allowlist 解析（只认 ``python -m pip install ...`` 等已知形态），不执行任意 shell；
-- 每个 subprocess 都带 ``timeout``；测试命令失败/超时如实落结果。
+- 每个 subprocess 都带 ``timeout``；测试命令失败/超时如实落结果；
+- **密钥剥离**：venv/install/pytest 子进程环境剥掉 ``*API_KEY*``/``*SECRET*``/``*TOKEN*`` 等凭据键；
+- **禁网（尽力而为）**：venv/pytest 子进程把代理指向不可达本地地址，阻断走代理的外发
+  （非代理直连 socket 仍可穿透，完整隔离需容器/受限账号，本工单不追求完整容器化）；
+- **可执行入口拦截**：不受信 candidate patch 若触碰 ``setup.py``/``pyproject.toml``/
+  ``conftest.py``/``pytest.ini``/``tox.ini``/``sitecustomize.py``/``.pth`` 等入口，默认拒绝自动
+  执行并要求人工确认（显式 ``confirm_unsafe=True`` 才放行）。
 
 用法：
 - 本地跑一条 swebench 链路：``python -m execution_agent swebench run <instance_id> <patch-or->``
@@ -113,6 +119,68 @@ def validate_unified_diff(patch: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+# candidate patch（不受信）不允许触碰的「可执行入口」：pip 构建钩子 / pytest 钩子 / Python
+# 启动自动导入 / 安装脚本 / .pth（site-packages 导入时执行）。只要 diff 改到任一文件，
+# 默认拒绝自动执行（C2 安全边界，见 docs/code-review.md §1 C2）。
+_EXECUTABLE_ENTRYPOINT_BASENAMES = frozenset(
+    {
+        "setup.py",  # pip install -e . 的构建钩子，会执行
+        "setup.cfg",  # 可含 [tool:pytest.ini_options]，声明 pytest 插件
+        "pyproject.toml",  # build-system backend 会执行 + [tool.pytest.ini_options]
+        "conftest.py",  # pytest 收集期本地 hook，会执行
+        "pytest.ini",  # pytest 配置/插件入口
+        "tox.ini",  # [pytest] 配置/插件 + 可声明任意命令
+        "sitecustomize.py",  # 解释器启动自动导入
+        "usercustomize.py",  # 解释器启动自动导入
+    }
+)
+
+# 后缀形态的可执行入口（``*.pth`` 在 site-packages 导入时会被执行）。
+_EXECUTABLE_ENTRYPOINT_SUFFIXES = (".pth",)
+
+
+def patch_file_paths(patch: str) -> list[str]:
+    """从 unified diff 提取所有被触碰的文件路径（去重、保持出现顺序）。
+
+    覆盖三种文件头：``diff --git a/<p> b/<p>``、``--- a/<p>``、``+++ b/<p>``；
+    ``/dev/null``（新增/删除）不计入。unified diff 路径不含空格（git 用引号转义，这里
+    不解析带空格的路径）。
+    """
+    text = (patch or "").replace("\r\n", "\n")
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def add(p: str) -> None:
+        p = p.strip()
+        if p and p != "/dev/null" and p not in seen:
+            seen.add(p)
+            paths.append(p)
+
+    for m in re.finditer(r"^diff --git a/(\S+) b/(\S+)", text, re.MULTILINE):
+        add(m.group(1))
+        add(m.group(2))
+    # 无 ``diff --git`` 头的裸 ``--- a/… +++ b/…`` 兜底。
+    for m in re.finditer(r"^--- a/(\S+)", text, re.MULTILINE):
+        add(m.group(1))
+    for m in re.finditer(r"^\+\+\+ b/(\S+)", text, re.MULTILINE):
+        add(m.group(1))
+    return paths
+
+
+def touched_executable_entrypoints(paths: Sequence[str]) -> list[str]:
+    """返回 ``paths`` 里命中的可执行入口（排序去重）。空列表 = 不触碰入口。"""
+    hit: set[str] = set()
+    for raw in paths:
+        p = (raw or "").strip().strip("/")
+        if not p:
+            continue
+        if p.rsplit("/", 1)[-1] in _EXECUTABLE_ENTRYPOINT_BASENAMES:
+            hit.add(p)
+        elif p.endswith(_EXECUTABLE_ENTRYPOINT_SUFFIXES):
+            hit.add(p)
+    return sorted(hit)
+
+
 # ---------------------------------------------------------------- 子进程沙箱
 
 class ExecutionError(RuntimeError):
@@ -154,6 +222,64 @@ def _run_cmd(
         "stderr": (proc.stderr or "")[-max_output:],
         "timed_out": False,
     }
+
+
+# 子进程环境里要剥离的凭据键（大小写不敏感，子串匹配）。candidate patch 是不受信 diff，
+# venv/install/pytest 在污染工作树上运行，绝不能继承宿主环境里的 API key / secret / token。
+_SECRET_ENV_HINTS = (
+    "API_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "ACCESS_KEY",
+)
+
+# 禁网（尽力而为）时指向的不可达本地代理：走代理的 HTTP(S) 外发都会连不上。
+_NETWORK_DEAD_PROXY = "http://127.0.0.1:9/"
+
+# 会携带代理（可能内嵌 user:pass 凭据）的环境键；禁网时一并覆盖/清空。
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "SOCKS_PROXY",
+    "NO_PROXY",
+)
+
+
+def sanitize_exec_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """返回剥掉凭据键后的子进程环境（键大小写不敏感）。
+
+    不修改 ``os.environ``，只返回给 ``subprocess`` 用的副本；``base=None`` 时以当前
+    环境为底。仅按**键名**剥离，不打印/不拷贝键值（密钥绝不进日志或 evidence）。
+    """
+    env = dict(base if base is not None else os.environ)
+    for key in list(env):
+        up = key.upper()
+        if any(hint in up for hint in _SECRET_ENV_HINTS):
+            env.pop(key, None)
+    return env
+
+
+def exec_subprocess_env(*, network: bool) -> dict[str, str]:
+    """构造不受信代码执行子进程（venv/install/pytest）的环境。
+
+    - 一律剥掉凭据键（``sanitize_exec_env``）；
+    - ``network=False`` 时把代理指向不可达本地地址并清空 ``NO_PROXY``，尽力阻断走代理
+      的外发（venv 创建、pytest 跑测试用）；pip install 因要拉依赖，用 ``network=True``。
+    """
+    env = sanitize_exec_env()
+    if not network:
+        for key in _PROXY_ENV_KEYS:
+            env[key.upper()] = _NETWORK_DEAD_PROXY
+            env[key.lower()] = _NETWORK_DEAD_PROXY
+        env["NO_PROXY"] = ""
+        env["no_proxy"] = ""
+    return env
 
 
 def _ensure_git() -> str:
@@ -463,7 +589,14 @@ class SwebenchLocalEvaluator:
         timeout_s: float = 1800.0,
         system_site_packages: bool = False,
         python: str | None = None,
+        confirm_unsafe: bool = False,
     ) -> ExecutionVerdict:
+        """跑一条 SWE-bench 本地真执行链路。
+
+        candidate patch 视为**不受信**输入：默认若触碰可执行入口（setup.py/pyproject.toml/
+        conftest.py/pytest 插件等）直接返回 ``correct=None`` 并拒绝执行；仅当调用方显式
+        ``confirm_unsafe=True``（人工审查确认）才放行，落到同一工作树的 install/test。
+        """
         method = "swebench_local_execution"
         ok, why = validate_unified_diff(patch)
         if not ok:
@@ -471,6 +604,15 @@ class SwebenchLocalEvaluator:
         if not re.fullmatch(r"[0-9a-f]{40}", instance.base_commit):
             return ExecutionVerdict(
                 None, method, f"base_commit 必须 pin 到完整 40 位 hex：{instance.base_commit!r}"
+            )
+        blocked = touched_executable_entrypoints(patch_file_paths(patch))
+        if blocked and not confirm_unsafe:
+            return ExecutionVerdict(
+                None,
+                method,
+                f"candidate patch 触碰可执行入口（不受信来源默认拒绝自动执行，"
+                f"人工审查确认后传 confirm_unsafe=True 放行）：{blocked}",
+                {"blocked_entrypoints": blocked},
             )
 
         root = Path(work_dir).resolve()
@@ -615,7 +757,8 @@ class SwebenchLocalEvaluator:
         args = [python, "-m", "venv", str(venv)]
         if system_site_packages:
             args.append("--system-site-packages")
-        made = _run_cmd(args, timeout=300)
+        # venv 创建无需网络；剥密钥 + 禁网（尽力而为），不给不受信 patch 从此处继承凭据/代理。
+        made = _run_cmd(args, timeout=300, env=exec_subprocess_env(network=False))
         if made["exit"] != 0:
             raise ExecutionError(f"创建 venv 失败：{made['stderr'][:300]}")
         vpy = venv / ("Scripts" if os.name == "nt" else "bin") / "python"
@@ -625,17 +768,30 @@ class SwebenchLocalEvaluator:
         if install_tokens is None:
             raise ExecutionError(f"install 命令不在 allowlist：{instance.install!r}（不执行任意 shell）")
         if install_tokens:
-            pip = _run_cmd([str(vpy), *install_tokens[1:]], cwd=repo_dir, timeout=timeout_s)
+            # pip install 需拉依赖，保留网络但剥掉凭据键（setup.py 构建钩子若被 patch 篡改，
+            # 已在 run() 的可执行入口拦截处拒绝，到此的 install 命令运行的是受信版本）。
+            pip = _run_cmd(
+                [str(vpy), *install_tokens[1:]],
+                cwd=repo_dir,
+                timeout=timeout_s,
+                env=exec_subprocess_env(network=True),
+            )
             if pip["exit"] != 0:
                 raise ExecutionError(
                     f"install 失败（{install_tokens[2:]}）：{(pip['stderr'] or pip['stdout'])[:400]}"
                 )
             evidence["install"] = "ok"
         # 保证 pytest 可用（官方镜像里预装；本地 venv 不带，需显式装）。
-        ensure_pytest = _run_cmd([str(vpy), "-m", "pytest", "--version"], timeout=120)
+        ensure_pytest = _run_cmd(
+            [str(vpy), "-m", "pytest", "--version"],
+            timeout=120,
+            env=exec_subprocess_env(network=False),
+        )
         if ensure_pytest["exit"] != 0:
             pip_pytest = _run_cmd(
-                [str(vpy), "-m", "pip", "install", "pytest"], timeout=timeout_s
+                [str(vpy), "-m", "pip", "install", "pytest"],
+                timeout=timeout_s,
+                env=exec_subprocess_env(network=True),
             )
             if pip_pytest["exit"] != 0:
                 raise ExecutionError(f"安装 pytest 失败：{pip_pytest['stderr'][:300]}")
@@ -694,6 +850,7 @@ class SwebenchLocalEvaluator:
                 cwd=repo_dir,
                 timeout=timeout_s,
                 max_output=8_000_000,  # django 整个测试模块日志可达几十 KB，截 4000 会漏掉前部 label
+                env=exec_subprocess_env(network=False),
             )
             status.update(_parse_django_log(r["stdout"]))
             status.update(_parse_django_log(r["stderr"]))
@@ -741,6 +898,7 @@ class SwebenchLocalEvaluator:
                 [str(vpy), "-m", "pytest", "-q", "--tb=short", node],
                 cwd=repo_dir,
                 timeout=timeout_s,
+                env=exec_subprocess_env(network=False),
             )
             code = r["exit"]
             if code == 0:
@@ -1095,6 +1253,11 @@ def _build_parser() -> argparse.ArgumentParser:
     swe.add_argument("--data-file", default=None, help="materialized 实例 JSONL（缺省走 HF materialize）。")
     swe.add_argument("--work-dir", default=None, help=f"工作目录（默认 {default_exec_work_dir()}）。")
     swe.add_argument("--timeout", type=float, default=1800.0, help="整体超时秒数。")
+    swe.add_argument(
+        "--confirm-unsafe",
+        action="store_true",
+        help="人工审查确认后放行触碰可执行入口（setup.py/conftest.py 等）的 candidate patch；默认拒绝。",
+    )
 
     bf = sub.add_parser("bfcl", help="BFCL 官方 checker（需 bfcl-eval + materialized entry）。")
     bf.add_argument("entry_file", help="materialized BFCL entry JSON（含 function/question/initial_config/involved_classes）。")
@@ -1137,7 +1300,11 @@ def _swebench_cli(args) -> int:
         return 1
     patch = sys.stdin.read() if args.patch == "-" else Path(args.patch).read_text(encoding="utf-8")
     verdict = SwebenchLocalEvaluator().run(
-        instance, patch, args.work_dir or default_exec_work_dir(), timeout_s=args.timeout
+        instance,
+        patch,
+        args.work_dir or default_exec_work_dir(),
+        timeout_s=args.timeout,
+        confirm_unsafe=args.confirm_unsafe,
     )
     print(_format_verdict(verdict))
     return 0 if verdict.correct is not None else 1

