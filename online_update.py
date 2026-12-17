@@ -14,7 +14,7 @@ M2 闭环的最后一块：把 M2-② WPM（:mod:`wpm`）+ M2-③ Self-Credit（
 替代信号的软标签口径（§2.1/§2.2）：
 
 - WPM 三态 → 质量 `q`：progressed=1.0、stalled=0.5、regressed=0.0；判不了→无信号（跳过该样本）；
-- Self-Credit → 重要性 `w`（关键步=1.0，非关键=0.0；判不了→1.0 单步全额归因）；
+- Self-Credit → 重要性 `w`（组内归一化的连续 `credits[0]` ∈ [0,1]；判不了→1.0 单步全额归因）；
 - ``soft_correct = 0.5 + w·(q − 0.5)`` ∈ [0,1]，只落到**被执行的模型**上，未执行候选记 0.5
   （未知中性）——替代 M1 的逐候选 correct GT（开放域没有每步 GT）。
 
@@ -78,8 +78,9 @@ def progress_quality(signal: Any) -> float | None:
 def soft_correct(progress_signal: Any, credit_importance: float | None = 1.0) -> float | None:
     """替代信号 → 软正确率 ``0.5 + w·(q − 0.5)`` ∈ [0,1]，替代 M1 的 correct GT。
 
-    ``w`` = Self-Credit 重要性（关键步≈1、非关键≈0），缺省 1.0（判不了时单步全额归因，
-    只信 WPM）；``q`` = WPM 质量分。WPM 判不了 → ``None``（该样本无替代信号，跳过）。
+    ``w`` = Self-Credit 重要性（组内归一化的连续 credit ∈ [0,1]，关键步≈1、非关键≈0 是
+    其二元退化），缺省 1.0（判不了时单步全额归因，只信 WPM）；``q`` = WPM 质量分。
+    WPM 判不了 → ``None``（该样本无替代信号，跳过）。
     """
     q = progress_quality(progress_signal)
     if q is None:
@@ -92,18 +93,18 @@ def soft_correct(progress_signal: Any, credit_importance: float | None = 1.0) ->
 def credit_importance_from_record(record: Mapping[str, Any]) -> float:
     """从 credit.jsonl 的一行提取「这一步的重要性」∈ [0,1]（单步轨迹取首步）。
 
-    - ``key_steps[0]`` 优先（Self-Credit 关键与否的二元信号）；
-    - 回退 ``credits[0]``（组内归一化的重要性分数）；
+    - ``credits[0]`` 优先（Self-Credit 组内归一化的连续重要性分数，保留逐步粗细粒度）；
+    - 回退 ``key_steps[0]``（Self-Credit 关键与否的二元信号，仅当 ``credits`` 缺失时覆盖）；
     - 都缺失 / 判不了（``credits=null``）→ 1.0（单步全额归因，退化为只信 WPM）。
     """
-    key_steps = record.get("key_steps")
-    if isinstance(key_steps, (list, tuple)) and key_steps:
-        return 1.0 if key_steps[0] else 0.0
     credits = record.get("credits")
     if isinstance(credits, (list, tuple)) and credits:
         v = credits[0]
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             return min(1.0, max(0.0, float(v)))
+    key_steps = record.get("key_steps")
+    if isinstance(key_steps, (list, tuple)) and key_steps:
+        return 1.0 if key_steps[0] else 0.0
     return 1.0
 
 

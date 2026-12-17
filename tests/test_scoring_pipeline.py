@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import config
 from answer_table import AnswerEntry
 from scoring_pipeline import (
     ApiResult,
+    OpenAIApiClient,
     build_answer_table,
     default_runs_path,
     default_scoring_model_ids,
@@ -280,3 +283,110 @@ def test_load_run_map_skips_half_written_trailing_line(tmp_path: Path):
     latest = load_run_map(runs)
     assert set(latest) == {("case_0", "m1")}
     assert latest[("case_0", "m1")]["status"] == "ok"
+
+
+# ---------------------------------------------------------------- OpenAIApiClient.complete（T3）
+
+WEAK_ID = "model:qwen2.5-7b:v1"  # siliconflow endpoint，非复合画像
+
+
+def _secrets() -> config.Secrets:
+    return config.Secrets(siliconflow_api_key="sk-sf-123", original_api_key="sk-ori-456")
+
+
+def _ok_response(content: str = "answer", *, usage=None, tool_calls=None, finish_reason: str = "stop"):
+    message = SimpleNamespace(content=content, tool_calls=tool_calls or [])
+    choice = SimpleNamespace(message=message, finish_reason=finish_reason)
+    return SimpleNamespace(choices=[choice], usage=usage)
+
+
+class _FakeCompletions:
+    """记录 create 调用并回传预设 response 或抛预设异常。"""
+
+    def __init__(self, response=None, exc=None):
+        self.response = response
+        self.exc = exc
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.exc is not None:
+            raise self.exc
+        return self.response
+
+
+def _client_with(response=None, exc=None):
+    """构造 OpenAIApiClient，把 ``_client_for`` 换成固定 fake 客户端，返回 (client, completions)。"""
+    client = OpenAIApiClient(_secrets())
+    completions = _FakeCompletions(response=response, exc=exc)
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    client._client_for = lambda endpoint: fake
+    return client, completions
+
+
+def test_openai_client_complete_parses_new_usage_naming():
+    usage = SimpleNamespace(input_tokens=12, output_tokens=7)
+    client, completions = _client_with(response=_ok_response("hi", usage=usage))
+    result = client.complete(WEAK_ID, [{"role": "user", "content": "q"}])
+
+    assert result.status == "ok"
+    assert result.raw_output == "hi"
+    assert result.input_tokens == 12
+    assert result.output_tokens == 7
+    assert result.finish_reason == "stop"
+    # 按画像 api_model 与 messages 透传（非复合画像 id）。
+    assert completions.calls[0]["model"] == config.MODEL_PROFILES[WEAK_ID].api_model
+    assert completions.calls[0]["messages"] == [{"role": "user", "content": "q"}]
+
+
+def test_openai_client_complete_falls_back_to_legacy_usage_naming():
+    # 旧 SDK/网关用 prompt_tokens/completion_tokens，兼容回退。
+    usage = SimpleNamespace(prompt_tokens=30, completion_tokens=9)
+    client, _ = _client_with(response=_ok_response("hi", usage=usage))
+    result = client.complete(WEAK_ID, [{"role": "user", "content": "q"}])
+
+    assert result.input_tokens == 30
+    assert result.output_tokens == 9
+
+
+def test_openai_client_complete_extracts_tool_calls():
+    fn = SimpleNamespace(name="bash", arguments='{"cmd":"ls"}')
+    tc = SimpleNamespace(id="call_1", type="function", function=fn)
+    client, _ = _client_with(response=_ok_response("", tool_calls=[tc]))
+    result = client.complete(WEAK_ID, [])
+
+    assert result.tool_calls == (
+        {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"ls"}'}},
+    )
+
+
+def test_openai_client_complete_empty_choices_is_error():
+    client, _ = _client_with(response=SimpleNamespace(choices=[], usage=None))
+    result = client.complete(WEAK_ID, [])
+    assert result.status == "error"
+    assert result.error == "empty choices"
+
+
+def test_openai_client_complete_timeout_is_timeout():
+    from openai import APITimeoutError
+
+    import httpx
+
+    exc = APITimeoutError(request=httpx.Request("POST", "https://api.example.com/v1"))
+    client, _ = _client_with(exc=exc)
+    result = client.complete(WEAK_ID, [])
+    assert result.status == "timeout"
+
+
+def test_openai_client_complete_exception_masks_secret():
+    client, _ = _client_with(exc=RuntimeError("boom with sk-sf-123 in message"))
+    result = client.complete(WEAK_ID, [])
+    assert result.status == "error"
+    assert "sk-sf-123" not in result.error
+    assert "***" in result.error
+
+
+def test_openai_client_redact_masks_all_secrets():
+    client = OpenAIApiClient(_secrets())
+    assert client._redact("k=sk-sf-123, other=sk-ori-456") == "k=***, other=***"
+    assert client._redact("no secret here") == "no secret here"

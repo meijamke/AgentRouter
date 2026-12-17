@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -296,6 +297,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     seeds = [int(s) for s in args.seeds.split(",") if s.strip() != ""]
+    if not seeds:
+        print("--seeds 解析为空：至少给一个随机种子。", file=sys.stderr)
+        return 1
     baseline = _load_or_train_baseline(args)
 
     print(f"设备轨迹步数      : {len(steps)}")

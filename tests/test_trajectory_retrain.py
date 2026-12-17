@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import routing_eval
 import torch
@@ -231,3 +233,21 @@ def test_main_save_refuses_on_degradation(monkeypatch, tmp_path):
 
     assert rc == 1
     assert not save_path.exists()
+
+
+# ---------------------------------------------------------------- 空边界（T5）
+
+def test_evaluate_on_steps_empty_is_nan_boundary():
+    # 零评测查询：n_queries=0，NDCG/正确率退化为 NaN（不崩溃，记录「无评测数据」边界）。
+    res = evaluate_on_steps(ScoreNet(), [], {})
+    assert res.n_queries == 0
+    assert math.isnan(res.ndcg_mean)
+    assert math.isnan(res.routed_correct_rate)
+
+
+def test_main_empty_seeds_returns_error(monkeypatch):
+    # --seeds 解析为空 → 提示并返回非零（不进入 seeds[0] IndexError / NaN 静默路径）。
+    steps = [_step("inst0")]
+    monkeypatch.setattr(trajectory_retrain, "load_device_trajectories", lambda path=None: steps)
+    rc = trajectory_retrain.main(["--seeds", ""])
+    assert rc == 1
