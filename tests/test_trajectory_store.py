@@ -270,3 +270,41 @@ def test_collect_summary_dataclass_fields(tmp_path: Path):
     assert summary.prefixes == 1
     assert summary.collected == 1
     assert summary.trajectories_path.endswith("t.jsonl")
+
+
+# ---------------------------------------------------------------- 坏行容错 + 部分上报（T9）
+
+def test_store_load_skips_half_written_trailing_line(tmp_path: Path):
+    # 进程写一行写到一半被 kill 留下的半写行：读入不崩，已落盘轨迹保留 → 断点续存不失效。
+    path = tmp_path / "trajectories.jsonl"
+    good = json.dumps(trajectory_to_dict(_trajectory("p1")), ensure_ascii=False)
+    path.write_text(good + "\n" + '{"query_id": "p2", "cont', encoding="utf-8")
+
+    store = TrajectoryStore(path)
+    loaded = store.load()
+    assert [t.query_id for t in loaded] == ["p1"]
+
+
+def test_store_flush_keeps_unreported_pending_on_partial_report(tmp_path: Path):
+    # reporter 部分上报（返回条数 < 待报条数）：未上报的保留待下次 flush 重试，不静默丢弃。
+    batches: list[list[str]] = []
+
+    class _PartialReporter:
+        def report(self, trajectories):
+            batches.append([t.query_id for t in trajectories])
+            # 每次只成功上报前 1 条。
+            return 1
+
+    store = TrajectoryStore(tmp_path / "t.jsonl", reporter=_PartialReporter())
+    store.append(_trajectory("p1"))
+    store.append(_trajectory("p2"))
+
+    assert store.flush() == 1
+    assert batches == [["p1", "p2"]]
+    # p1 已上报、被清掉；p2 未上报、保留。
+    assert [t.query_id for t in store._pending] == ["p2"]
+
+    # 再次 flush：p2 重试上报。
+    assert store.flush() == 1
+    assert batches == [["p1", "p2"], ["p2"]]
+    assert store._pending == []

@@ -609,13 +609,14 @@ def render_config_snippet(payload: Mapping[str, Any]) -> str:
     lines = ["# M3-⑤ 真机实测回填（probe_device_latency.py 生成）——替换 config.py 三档画像占位 tps"]
     for profile_id, entry in sorted((payload.get("tps") or {}).items()):
         lines.append(
-            f"#   {profile_id}: input_tps={entry['input_tps']} output_tps={entry['output_tps']}"
+            f"#   {profile_id}: input_tps={entry.get('input_tps', float('nan'))} "
+            f"output_tps={entry.get('output_tps', float('nan'))}"
             f" (n={int(entry.get('n_samples', 0))})"
         )
     for peer, entry in sorted((payload.get("rtt") or {}).items()):
         lines.append(
-            f"#   星闪 RTT {peer}: sliding_mean={entry['sliding_mean_ms']}ms "
-            f"median={entry['median_ms']}ms (n={int(entry.get('n_samples', 0))})"
+            f"#   星闪 RTT {peer}: sliding_mean={entry.get('sliding_mean_ms', float('nan'))}ms "
+            f"median={entry.get('median_ms', float('nan'))}ms (n={int(entry.get('n_samples', 0))})"
         )
     return "\n".join(lines)
 

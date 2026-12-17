@@ -399,3 +399,32 @@ def test_missing_judge_reason_none_when_judge_connected():
 def test_main_without_judge_refuses_with_exit_code(capsys):
     assert device_trajectory.main([]) == 1
     assert "未接 judge" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- observe_candidate / invert（T6）
+
+def test_invert_device_profiles_reverses_mapping():
+    mapping = {"device-weak": WEAK, "device-medium": MEDIUM, "device-strong": STRONG}
+    assert device_trajectory.invert_device_profiles(mapping) == {
+        WEAK: "device-weak",
+        MEDIUM: "device-medium",
+        STRONG: "device-strong",
+    }
+    assert device_trajectory.invert_device_profiles({}) == {}
+
+
+def test_observe_candidate_failure_records_success_none(tmp_path: Path):
+    # 非选中候选执行失败/断连 → success=None、时延 0（判定不了，不伪造）。
+    collector, _, _ = _collector(tmp_path, judge=lambda rec, out: True)
+
+    class _BoomChannel:
+        def call(self, device_id: str, model_id: str, ctx):
+            raise ModelExecutionError(model_id, "timeout", 45000.0, "boom")
+
+    collector._channel = _BoomChannel()
+    obs = collector._observe_candidate(_record("p1"), "ctx", MEDIUM, "device-medium")
+
+    assert obs.success is None
+    assert obs.end_to_end_latency_ms == 0.0
+    assert obs.input_tokens == 0  # 失败时 output=None、ctx 未写入 token 估算
+    assert obs.output_tokens == 0

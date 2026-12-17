@@ -171,23 +171,35 @@ class TrajectoryStore:
         self._pending.append(trajectory)
 
     def flush(self) -> int:
-        """批量上报待报轨迹并清空；返回本次上报条数。"""
+        """批量上报待报轨迹并清空；返回本次上报条数。
+
+        reporter 部分上报（返回条数 < 待报条数）时，只清掉已上报的前缀，未上报的
+        保留待下次 ``flush`` 重试，不静默丢弃。
+        """
         if not self._pending:
             return 0
         reported = self._reporter.report(list(self._pending))
-        self._pending.clear()
+        if reported >= len(self._pending):
+            self._pending.clear()
+        else:
+            del self._pending[: max(0, reported)]
         return reported
 
     def load(self) -> list[Trajectory]:
-        """读回已落盘的全部轨迹（文件缺失视为空）。"""
+        """读回已落盘的全部轨迹（文件缺失视为空；半写/非法行跳过，保住其余轨迹）。"""
         trajectories: list[Trajectory] = []
         if not self._path.is_file():
             return trajectories
         with self._path.open(encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
-                if line:
-                    trajectories.append(trajectory_from_dict(json.loads(line)))
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # 进程被 kill 留下的半写行 / 非法 JSON：跳过，断点续存不失效
+                trajectories.append(trajectory_from_dict(record))
         return trajectories
 
     def existing_query_ids(self) -> set[str]:
