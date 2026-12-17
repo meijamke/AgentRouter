@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ import pytest
 from execution_agent import (
     ExecutionVerdict,
     GIT_CLONE_MIRRORS,
+    BfclLocalChecker,
     StructuredResponder,
     SwebenchInstance,
     SwebenchLocalEvaluator,
@@ -254,6 +257,242 @@ def test_decode_bfcl_calls_rejects_bad_arguments():
         decode_bfcl_calls(
             [{"function": {"name": "f", "arguments": "[1,2]"}}], {"f"}
         )
+
+
+# ---------------------------------------------------------------- BFCL 状态机（execute_and_check，mock bfcl_eval）
+
+
+def _bfcl_entry(*, n_turns: int = 1) -> dict:
+    """materialize 出的最小 BFCL entry（function/question/initial_config/involved_classes/id）。"""
+    return {
+        "function": [{"name": "get_weather"}],
+        "question": [f"question {i}" for i in range(n_turns)],
+        "initial_config": {},
+        "involved_classes": [],
+        "id": "get_weather_single_turn",
+    }
+
+
+def _fake_module(name: str, **attrs) -> types.ModuleType:
+    mod = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(mod, key, value)
+    return mod
+
+
+def _install_fake_bfcl(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    convert_to_tool,
+    execute_multi_turn_func_call,
+    multi_turn_checker,
+    multi_turn_irrelevance_checker,
+) -> None:
+    """把 bfcl_eval 的 import 与内部函数换成可控假件。
+
+    ``execute_and_check`` 是在函数体内 ``from bfcl_eval... import ...`` 的，所以要把
+    整个模块链（含中间包）都插进 ``sys.modules``，逐级 import 才能命中。
+    """
+    modules = {
+        "bfcl_eval": _fake_module("bfcl_eval"),
+        "bfcl_eval.constants": _fake_module("bfcl_eval.constants"),
+        "bfcl_eval.model_handler": _fake_module("bfcl_eval.model_handler"),
+        "bfcl_eval.eval_checker": _fake_module("bfcl_eval.eval_checker"),
+        "bfcl_eval.eval_checker.multi_turn_eval": _fake_module("bfcl_eval.eval_checker.multi_turn_eval"),
+        "bfcl_eval.constants.type_mappings": _fake_module(
+            "bfcl_eval.constants.type_mappings", GORILLA_TO_OPENAPI={}
+        ),
+        "bfcl_eval.constants.enums": _fake_module(
+            "bfcl_eval.constants.enums",
+            ModelStyle=types.SimpleNamespace(OPENAI_COMPLETIONS="openai-completions"),
+        ),
+        "bfcl_eval.model_handler.utils": _fake_module(
+            "bfcl_eval.model_handler.utils", convert_to_tool=convert_to_tool
+        ),
+        "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils": _fake_module(
+            "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_utils",
+            execute_multi_turn_func_call=execute_multi_turn_func_call,
+        ),
+        "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker": _fake_module(
+            "bfcl_eval.eval_checker.multi_turn_eval.multi_turn_checker",
+            multi_turn_checker=multi_turn_checker,
+            multi_turn_irrelevance_checker=multi_turn_irrelevance_checker,
+        ),
+    }
+    for name, mod in modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+def _weather_call(day: str) -> dict:
+    return {"function": {"name": "get_weather", "arguments": f'{{"day": "{day}"}}'}}
+
+
+def test_execute_and_check_single_turn_pass(monkeypatch: pytest.MonkeyPatch):
+    executed: list[list[str]] = []
+
+    def convert_to_tool(function, mapping, style):
+        return [{"function": {"name": "get_weather"}}]
+
+    def execute(decoded, initial_config, involved_classes, namespace, entry_id, long_context):
+        executed.append(list(decoded))
+
+    _install_fake_bfcl(
+        monkeypatch,
+        convert_to_tool=convert_to_tool,
+        execute_multi_turn_func_call=execute,
+        multi_turn_checker=lambda *a, **k: {"valid": True},
+        multi_turn_irrelevance_checker=lambda *a, **k: {"valid": True},
+    )
+
+    verdict = BfclLocalChecker().execute_and_check(
+        _bfcl_entry(),
+        [["get_weather(day='tomorrow')"]],
+        [[_weather_call("tomorrow")]],
+    )
+    assert verdict.correct is True
+    assert executed == [["get_weather(day='tomorrow')"]]
+
+
+def test_execute_and_check_multi_turn_pass(monkeypatch: pytest.MonkeyPatch):
+    executed: list[list[str]] = []
+
+    def convert_to_tool(function, mapping, style):
+        return [{"function": {"name": "get_weather"}}]
+
+    def execute(decoded, *args, **kwargs):
+        executed.append(list(decoded))
+
+    def checker(results, ground_truth, entry, base_name, namespace):
+        # 两轮都必须有解码结果，不能有空轮（M8：多轮被压成单轮会导致后几轮恒空）。
+        assert len(results) == 2
+        assert all(results)
+        return {"valid": True}
+
+    _install_fake_bfcl(
+        monkeypatch,
+        convert_to_tool=convert_to_tool,
+        execute_multi_turn_func_call=execute,
+        multi_turn_checker=checker,
+        multi_turn_irrelevance_checker=lambda *a, **k: {"valid": True},
+    )
+
+    verdict = BfclLocalChecker().execute_and_check(
+        _bfcl_entry(n_turns=2),
+        [["get_weather(day='tomorrow')"], ["get_weather(day='today')"]],
+        [[_weather_call("tomorrow")], [_weather_call("today")]],
+    )
+    assert verdict.correct is True
+    assert len(executed) == 2  # 两轮都执行了状态机，而非压成单轮
+
+
+def test_execute_and_check_decode_error_returns_false(monkeypatch: pytest.MonkeyPatch):
+    def convert_to_tool(function, mapping, style):
+        return [{"function": {"name": "get_weather"}}]
+
+    _install_fake_bfcl(
+        monkeypatch,
+        convert_to_tool=convert_to_tool,
+        execute_multi_turn_func_call=lambda *a, **k: None,
+        multi_turn_checker=lambda *a, **k: {"valid": True},
+        multi_turn_irrelevance_checker=lambda *a, **k: {"valid": True},
+    )
+
+    # 函数名不在 allowed → decode 抛 ValueError → correct=False。
+    verdict = BfclLocalChecker().execute_and_check(
+        _bfcl_entry(),
+        [["get_weather(day='tomorrow')"]],
+        [[{"function": {"name": "rm", "arguments": "{}"}}]],
+    )
+    assert verdict.correct is False
+    assert "不在任务 schema" in verdict.reason
+    assert "allowed_sorted" in verdict.evidence
+
+
+def test_execute_and_check_missing_field_returns_none(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(BfclLocalChecker, "_import_bfcl", lambda self: object())
+    entry = {"function": [{"name": "get_weather"}], "question": ["q"], "involved_classes": []}
+    verdict = BfclLocalChecker().execute_and_check(
+        entry, [["get_weather(day='x')"]], [[_weather_call("x")]]
+    )
+    assert verdict.correct is None
+    assert "缺必需字段" in verdict.reason
+
+
+def test_execute_and_check_checker_exception_returns_none(monkeypatch: pytest.MonkeyPatch):
+    def convert_to_tool(function, mapping, style):
+        return [{"function": {"name": "get_weather"}}]
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("checker boom")
+
+    _install_fake_bfcl(
+        monkeypatch,
+        convert_to_tool=convert_to_tool,
+        execute_multi_turn_func_call=lambda *a, **k: None,
+        multi_turn_checker=explode,
+        multi_turn_irrelevance_checker=lambda *a, **k: {"valid": True},
+    )
+
+    verdict = BfclLocalChecker().execute_and_check(
+        _bfcl_entry(),
+        [["get_weather(day='tomorrow')"]],
+        [[_weather_call("tomorrow")]],
+    )
+    assert verdict.correct is None
+    assert "执行/比对失败" in verdict.reason and "checker boom" in verdict.reason
+
+
+def test_execute_and_check_turn_mismatch_returns_none(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(BfclLocalChecker, "_import_bfcl", lambda self: object())
+
+    # 1) tool_calls 轮数 ≠ ground_truth 轮数。
+    verdict = BfclLocalChecker().execute_and_check(
+        _bfcl_entry(n_turns=2),
+        [["get_weather(day='tomorrow')"]],
+        [[_weather_call("x")], [_weather_call("y")]],
+    )
+    assert verdict.correct is None
+    assert "ground_truth 轮数" in verdict.reason
+
+    # 2) tool_calls 轮数 ≠ entry["question"] 轮数（单轮 tool_calls 喂给两轮任务）。
+    verdict_q = BfclLocalChecker().execute_and_check(
+        _bfcl_entry(n_turns=2),
+        [["get_weather(day='tomorrow')"]],
+        [[_weather_call("x")]],
+    )
+    assert verdict_q.correct is None
+    assert "任务轮数" in verdict_q.reason
+
+
+def test_execute_and_check_empty_tool_calls_returns_none(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(BfclLocalChecker, "_import_bfcl", lambda self: object())
+    verdict = BfclLocalChecker().execute_and_check(
+        _bfcl_entry(), [["get_weather(day='x')"]], []
+    )
+    assert verdict.correct is None
+    assert "无结构化 tool_calls" in verdict.reason
+
+
+def test_judge_execution_bfcl_multi_turn_uses_per_turn(monkeypatch: pytest.MonkeyPatch):
+    captured: dict = {}
+
+    def fake_execute_and_check(self, entry, ground_truth, tool_calls_by_turn):
+        captured["turns"] = list(tool_calls_by_turn)
+        return ExecutionVerdict(True, "bfcl_official_state_response_irrelevance", "")
+
+    monkeypatch.setattr(BfclLocalChecker, "execute_and_check", fake_execute_and_check)
+    record = {
+        "ground_truth": [["a"], ["b"]],
+        "initial_config": {},
+        "function": [{"name": "get_weather"}],
+        "question": ["q1", "q2"],
+        "involved_classes": [],
+        "id": "get_weather_multi_turn",
+    }
+    calls = [[_weather_call("x")], [_weather_call("y")]]
+    verdict = judge_execution("bfcl", record=record, tool_calls=calls[0], tool_calls_by_turn=calls)
+    assert verdict.correct is True
+    assert len(captured["turns"]) == 2  # 按轮传入，没有被压成单轮
 
 
 # ---------------------------------------------------------------- PinchBench 阈值
@@ -583,3 +822,26 @@ def test_swebench_local_rejects_non_diff_and_bad_commit(tmp_path: Path):
     verdict = evaluator.run(bad, _GOLD_PATCH, tmp_path / "w2")
     assert verdict.correct is None
     assert "base_commit" in verdict.reason
+
+
+def test_swebench_run_catches_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """M9：run() 顶层兜底，非 ExecutionError（如 OSError）也判不了而非击穿调用方。"""
+    inst = SwebenchInstance(
+        instance_id="x",
+        repo="django/django",
+        base_commit="a" * 40,
+        fail_to_pass=("tests/test_x.py::test_a",),
+        pass_to_pass=(),
+        install="",
+    )
+    evaluator = SwebenchLocalEvaluator(git="git")
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(evaluator, "_clone_and_apply", boom)
+    verdict = evaluator.run(inst, _GOLD_PATCH, tmp_path / "w")
+    assert verdict.correct is None
+    assert "执行异常" in verdict.reason
