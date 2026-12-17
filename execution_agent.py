@@ -41,6 +41,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -187,18 +188,33 @@ class ExecutionError(RuntimeError):
     """本地执行失败（clone/apply/install/test 的运行时错误），带结构化原因。"""
 
 
+# 各步骤的超时/输出上限常量（秒，集中口径，code-review e4）。clone/浅拉取的较长硬超时
+# 单独见 GIT_CLONE_TIMEOUT_S（下方 git clone 镜像段）；这里覆盖 git 轻操作 / venv / pytest /
+# 单条 swebench 整体链路。
+GIT_VERSION_TIMEOUT_S = 15.0        # git --version 探活
+GIT_OP_TIMEOUT_S = 60.0             # git init / remote add / config 等轻操作
+GIT_CHECKOUT_TIMEOUT_S = 300.0      # 浅拉取后 checkout 单个 base_commit
+GIT_APPLY_TIMEOUT_S = 120.0         # git apply --check / apply
+VENV_CREATE_TIMEOUT_S = 300.0       # python -m venv
+PYTEST_VERSION_TIMEOUT_S = 120.0    # pytest --version 探活
+SWEBENCH_RUN_TIMEOUT_S = 1800.0     # 单条 swebench 链路整体超时
+CMD_MAX_OUTPUT_DEFAULT = 4000       # _run_cmd 默认 stdout/stderr 上限（保留末尾）
+DJANGO_LOG_MAX_OUTPUT = 8_000_000   # django 整模块测试日志（需保留前部，调大到近无损）
+
+
 def _run_cmd(
     args: Sequence[str],
     *,
     cwd: Path | str | None = None,
     timeout: float,
     env: Mapping[str, str] | None = None,
-    max_output: int = 4000,
+    max_output: int = CMD_MAX_OUTPUT_DEFAULT,
 ) -> dict[str, Any]:
     """用参数列表跑一个外部命令，**绝不走 shell**；捕获输出并带上限。
 
     返回 ``{exit, stdout, stderr, timed_out}``；stdout/stderr 各截断到 ``max_output``
-    字符以免把日志塞爆 verdicts（跑测试需要完整日志解析的调用会调大该值）。超时/找不到
+    字符以免把日志塞爆 verdicts——截断**保留末尾**（``[-max_output:]``，丢弃前部）；
+    需要保留日志前部（如 django 整模块日志解析）的调用方调大 ``max_output``。超时/找不到
     命令统一抛 :class:`ExecutionError`。
     """
     try:
@@ -286,7 +302,7 @@ def _ensure_git() -> str:
     """确认 git 可用并返回其路径（无 git → 明确报错）。"""
     git = os.environ.get("AGENTROUTER_GIT_BIN", "git")
     try:
-        result = _run_cmd([git, "--version"], timeout=15)
+        result = _run_cmd([git, "--version"], timeout=GIT_VERSION_TIMEOUT_S)
     except ExecutionError as exc:
         raise ExecutionError(f"git 不可用：{exc}") from exc
     if result["exit"] != 0:
@@ -514,16 +530,39 @@ def _parse_install_command(command: str) -> list[str] | None:
 
     只认 ``python -m pip install ...`` / ``pip install ...``（含 ``-e .`` /
     ``-r requirements.txt`` 等 pip 参数），其余一律不执行（不跑任意 shell）。
+    用 ``shlex`` 做 POSIX 分词，正确识别带引号参数（如 ``pip install -e '.[dev]'``）；
+    引号不闭合等非法形态返回 ``None``。
     """
     text = (command or "").strip()
     if not text:
         return []
-    tokens = text.split()
-    if tokens[0] == "python" and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pip":
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        return None
+    if tokens and tokens[0] == "python" and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pip":
         return ["python", "-m", "pip", *tokens[3:]]
-    if tokens[0] in ("pip", "pip3") and len(tokens) >= 2 and tokens[1] == "install":
+    if tokens and tokens[0] in ("pip", "pip3") and len(tokens) >= 2 and tokens[1] == "install":
         return ["python", "-m", "pip", *tokens[1:]]
     return None
+
+
+def _write_patch_to_temp(patch: str) -> Path:
+    """把 patch 写到临时 ``.diff`` 文件并补尾换行，返回路径（调用方负责删除）。
+
+    ``newline="\\n"``：Windows 文本模式默认把写入的 ``\\n`` 翻成 ``\\r\\n``，会污染 patch
+    导致 ``git apply`` 上下文对不上（"patch does not apply"）。这里强制只写 LF；不带结尾
+    换行的最后一行会进 "corrupt patch"，补一个换行再交给 ``git apply``。
+    """
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
+    ) as f:
+        f.write(patch)
+        if not patch.endswith("\n"):
+            f.write("\n")
+        return Path(f.name)
 
 
 def git_apply_check(
@@ -531,7 +570,7 @@ def git_apply_check(
     repo_dir: Path | str,
     patch: str,
     *,
-    timeout: float = 120.0,
+    timeout: float = GIT_APPLY_TIMEOUT_S,
 ) -> tuple[bool, str]:
     """在 ``repo_dir`` 上跑 ``git apply --check``（参数列表，不 shell）。
 
@@ -539,19 +578,7 @@ def git_apply_check(
     可直接回喂 LLM 做「纠正」。不在此处做 unified-diff 格式校验（调用方先
     :func:`validate_unified_diff`）。
     """
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
-    ) as f:
-        # newline="\n"：Windows 文本模式默认把写入的 \n 翻成 \r\n，会污染 patch 导致
-        # git apply --check 上下文对不上（"patch does not apply"）。这里强制只写 LF。
-        f.write(patch)
-        if not patch.endswith("\n"):
-            # extract_unified_diff 会 strip 掉结尾换行，而 `git apply` 对不带结尾换行的
-            # 最后一行进 "corrupt patch" 报错——补一个换行再校验。
-            f.write("\n")
-        patch_path = f.name
+    patch_path = _write_patch_to_temp(patch)
     try:
         check = _run_cmd([git, "-C", str(repo_dir), "apply", "--check", patch_path], timeout=timeout)
         if check["exit"] == 0:
@@ -559,7 +586,7 @@ def git_apply_check(
         detail = ((check["stderr"] or check["stdout"]) or "").strip()
         return False, detail[-1000:]
     finally:
-        Path(patch_path).unlink(missing_ok=True)
+        patch_path.unlink(missing_ok=True)
 
 
 class SwebenchLocalEvaluator:
@@ -586,7 +613,7 @@ class SwebenchLocalEvaluator:
         patch: str,
         work_dir: Path | str,
         *,
-        timeout_s: float = 1800.0,
+        timeout_s: float = SWEBENCH_RUN_TIMEOUT_S,
         system_site_packages: bool = False,
         python: str | None = None,
         confirm_unsafe: bool = False,
@@ -695,14 +722,14 @@ class SwebenchLocalEvaluator:
         会因为上下文行尾不一致而报「patch does not apply」。
         """
         steps = [
-            ([self.git, "init", "--quiet", str(repo_dir)], 60),
-            ([self.git, "-C", str(repo_dir), "remote", "add", "origin", url], 60),
-            ([self.git, "-C", str(repo_dir), "config", "core.autocrlf", "false"], 60),
+            ([self.git, "init", "--quiet", str(repo_dir)], GIT_OP_TIMEOUT_S),
+            ([self.git, "-C", str(repo_dir), "remote", "add", "origin", url], GIT_OP_TIMEOUT_S),
+            ([self.git, "-C", str(repo_dir), "config", "core.autocrlf", "false"], GIT_OP_TIMEOUT_S),
             (
                 [self.git, "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", base_commit],
                 GIT_CLONE_TIMEOUT_S,
             ),
-            ([self.git, "-C", str(repo_dir), "checkout", "--quiet", base_commit], 300),
+            ([self.git, "-C", str(repo_dir), "checkout", "--quiet", base_commit], GIT_CHECKOUT_TIMEOUT_S),
         ]
         for args, timeout in steps:
             try:
@@ -728,23 +755,14 @@ class SwebenchLocalEvaluator:
         ok, detail = git_apply_check(self.git, repo_dir, patch)
         if not ok:
             raise ExecutionError(f"{label} git apply --check 失败：{detail[:400]}")
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
-        ) as f:
-            # newline="\n"：避免 Windows 文本模式把 \n 翻成 \r\n 污染 patch。
-            f.write(patch)
-            if not patch.endswith("\n"):
-                f.write("\n")
-            patch_path = f.name
+        patch_path = _write_patch_to_temp(patch)
         try:
-            applied = _run_cmd([self.git, "-C", str(repo_dir), "apply", patch_path], timeout=120)
+            applied = _run_cmd([self.git, "-C", str(repo_dir), "apply", patch_path], timeout=GIT_APPLY_TIMEOUT_S)
             if applied["exit"] != 0:
                 raise ExecutionError(f"{label} git apply 失败：{applied['stderr'][:400]}")
             evidence[label] = "ok"
         finally:
-            Path(patch_path).unlink(missing_ok=True)
+            patch_path.unlink(missing_ok=True)
 
     def _setup_venv(
         self,
@@ -760,7 +778,7 @@ class SwebenchLocalEvaluator:
         if system_site_packages:
             args.append("--system-site-packages")
         # venv 创建无需网络；剥密钥 + 禁网（尽力而为），不给不受信 patch 从此处继承凭据/代理。
-        made = _run_cmd(args, timeout=300, env=exec_subprocess_env(network=False))
+        made = _run_cmd(args, timeout=VENV_CREATE_TIMEOUT_S, env=exec_subprocess_env(network=False))
         if made["exit"] != 0:
             raise ExecutionError(f"创建 venv 失败：{made['stderr'][:300]}")
         vpy = venv / ("Scripts" if os.name == "nt" else "bin") / "python"
@@ -786,7 +804,7 @@ class SwebenchLocalEvaluator:
         # 保证 pytest 可用（官方镜像里预装；本地 venv 不带，需显式装）。
         ensure_pytest = _run_cmd(
             [str(vpy), "-m", "pytest", "--version"],
-            timeout=120,
+            timeout=PYTEST_VERSION_TIMEOUT_S,
             env=exec_subprocess_env(network=False),
         )
         if ensure_pytest["exit"] != 0:
@@ -851,7 +869,7 @@ class SwebenchLocalEvaluator:
                 [str(vpy), "tests/runtests.py", "--verbosity", "2", directive],
                 cwd=repo_dir,
                 timeout=timeout_s,
-                max_output=8_000_000,  # django 整个测试模块日志可达几十 KB，截 4000 会漏掉前部 label
+                max_output=DJANGO_LOG_MAX_OUTPUT,  # django 整个测试模块日志可达几十 KB，截 4000 会漏掉前部 label
                 env=exec_subprocess_env(network=False),
             )
             status.update(_parse_django_log(r["stdout"]))
@@ -1186,7 +1204,7 @@ def judge_execution(
     if benchmark == "bfcl":
         return _judge_bfcl(record, tool_calls, tool_calls_by_turn, **kwargs)
     if benchmark == "pinchbench":
-        return _judge_pinchbench(record, raw_output, **kwargs)
+        return _judge_pinchbench(record, **kwargs)
     return ExecutionVerdict(None, f"{benchmark}_unknown_execution", f"未知执行型 workload：{benchmark!r}")
 
 
@@ -1245,7 +1263,6 @@ def _judge_bfcl(
 
 def _judge_pinchbench(
     record: Mapping[str, Any] | None,
-    raw_output: str,
     **kwargs: Any,
 ) -> ExecutionVerdict:
     method = "pinchbench_official_grader_threshold"
@@ -1286,7 +1303,7 @@ def _build_parser() -> argparse.ArgumentParser:
     swe.add_argument("patch", help="candidate patch 文件路径，或 '-' 从 stdin 读。")
     swe.add_argument("--data-file", default=None, help="materialized 实例 JSONL（缺省走 HF materialize）。")
     swe.add_argument("--work-dir", default=None, help=f"工作目录（默认 {default_exec_work_dir()}）。")
-    swe.add_argument("--timeout", type=float, default=1800.0, help="整体超时秒数。")
+    swe.add_argument("--timeout", type=float, default=SWEBENCH_RUN_TIMEOUT_S, help="整体超时秒数。")
     swe.add_argument(
         "--confirm-unsafe",
         action="store_true",

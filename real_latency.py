@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import config
+from common import default_cache_path
 from device_env import UnknownDeviceError
 from edge_env import LocalApiClient
 from interfaces import DeviceState, LinkState, NetworkInfo, SparkLinkRadio
@@ -546,10 +547,7 @@ LATENCY_BACKFILL_ENV = "AGENTROUTER_LATENCY_BACKFILL_PATH"
 
 def default_backfill_path() -> Path:
     """``latency_backfill.json`` 默认路径：环境变量 或 ``~/.cache/agentrouter/latency_backfill.json``。"""
-    override = os.environ.get(LATENCY_BACKFILL_ENV)
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".cache" / "agentrouter" / "latency_backfill.json"
+    return default_cache_path(LATENCY_BACKFILL_ENV, "latency_backfill.json")
 
 
 def build_backfill_payload(
@@ -561,21 +559,21 @@ def build_backfill_payload(
     tps 取各档 ``input_tps_median`` / ``output_tps_median``（路由排序用，见
     :func:`router.profile_features` / :func:`train.compute_delay`）；rtt 取滑动平均与中位数。
     """
-    tps: dict[str, dict[str, float]] = {}
+    tps: dict[str, dict[str, Any]] = {}
     for summary in tps_summaries.values():
         tps[summary.profile_id] = {
             "input_tps": round(summary.input_tps_median, 3),
             "output_tps": round(summary.output_tps_median, 3),
-            "n_samples": float(summary.n_samples),
+            "n_samples": int(summary.n_samples),
         }
-    rtt: dict[str, dict[str, float]] = {}
+    rtt: dict[str, dict[str, Any]] = {}
     for summary in rtt_summaries.values():
         peer = f"{summary.initiator}-{summary.responder}"
         rtt[peer] = {
             "sliding_mean_ms": round(summary.mean_ms, 3),
             "median_ms": round(summary.median_ms, 3),
             "latest_ms": round(summary.latest_ms, 3),
-            "n_samples": float(summary.n_samples),
+            "n_samples": int(summary.n_samples),
         }
     return {"tps": tps, "rtt": rtt}
 

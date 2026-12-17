@@ -35,7 +35,9 @@ from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 import routing_eval
 from agent import InstanceSelector
+from common import default_cache_path, utc_now_iso
 from interfaces import ModelExecutor, RemoteChannel
+from train import DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_SEED
 
 # 环境变量：覆盖 trajectories.jsonl 的默认落盘路径（仓库外，不进 git）。
 TRAJECTORY_ENV = "AGENTROUTER_TRAJECTORY_PATH"
@@ -48,17 +50,9 @@ RETENTION_DAYS_ENV = "AGENTROUTER_TRAJECTORY_RETENTION_DAYS"
 DEFAULT_RETENTION_DAYS = 30
 
 
-def utc_now_iso() -> str:
-    """当前 UTC 时间的 ISO 字符串（轨迹采集时间戳）。"""
-    return datetime.now(timezone.utc).isoformat()
-
-
 def default_trajectory_path() -> Path:
     """trajectories.jsonl 默认路径：``AGENTROUTER_TRAJECTORY_PATH`` 或 ``~/.cache/agentrouter/trajectories.jsonl``。"""
-    override = os.environ.get(TRAJECTORY_ENV)
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".cache" / "agentrouter" / "trajectories.jsonl"
+    return default_cache_path(TRAJECTORY_ENV, "trajectories.jsonl")
 
 
 def default_retention_days() -> int:
@@ -508,9 +502,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", default=None, help="TwinRouterBench 数据目录。")
     parser.add_argument("--runs-path", default=None, help="runs.jsonl 路径（默认走 scoring_pipeline）。")
     parser.add_argument("--verdicts-path", default=None, help="verdicts.jsonl 路径（默认走 evaluator）。")
-    parser.add_argument("--epochs", type=int, default=200, help="score 网络训练轮数（离线，秒级）。")
-    parser.add_argument("--lr", type=float, default=0.05, help="score 网络学习率。")
-    parser.add_argument("--seed", type=int, default=0, help="score 网络训练随机种子。")
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS, help="score 网络训练轮数（离线，秒级）。")
+    parser.add_argument("--lr", type=float, default=DEFAULT_LR, help="score 网络学习率。")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="score 网络训练随机种子。")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="批量上报条数。")
     parser.add_argument("--no-resume", action="store_true", help="无视已落盘轨迹，从头重采（会重复跑真实 API）。")
     parser.add_argument("--timeout", type=float, default=None, help="单次调用超时秒数（默认 scoring_pipeline 45s）。")

@@ -343,11 +343,11 @@ def run_online_update(
     *,
     store: VersionedStore | None = None,
     init_state: Mapping[str, torch.Tensor] | None = None,
-    epochs: int = 200,
-    lr: float = 0.05,
-    seed: int = 0,
-    train_frac: float = 0.8,
-    holdout_seed: int = 0,
+    epochs: int = train.DEFAULT_EPOCHS,
+    lr: float = train.DEFAULT_LR,
+    seed: int = train.DEFAULT_SEED,
+    train_frac: float = train.DEFAULT_TRAIN_FRAC,
+    holdout_seed: int = train.DEFAULT_SEED,
 ) -> UpdateOutcome:
     """「替代信号样本 → 精调 → 新/旧对照 → 版本化下发」闭环。
 
@@ -419,7 +419,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--epochs", type=int, default=100, help="精调轮数（从旧权重出发，宜少于从零训练）。")
     parser.add_argument("--lr", type=float, default=0.01, help="精调学习率。")
     parser.add_argument("--seed", type=int, default=0, help="精调随机种子。")
-    parser.add_argument("--train-frac", type=float, default=0.8, help="held-out 训练占比。")
+    parser.add_argument("--train-frac", type=float, default=train.DEFAULT_TRAIN_FRAC, help="held-out 训练占比。")
     parser.add_argument("--holdout-seed", type=int, default=0, help="train/held-out 划分随机种子。")
     return parser
 

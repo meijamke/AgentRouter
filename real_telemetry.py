@@ -80,6 +80,9 @@ class TelemetrySource(Protocol):
 # - 无温度传感器 → 假设处于正常温度，热降频由折扣 EMA 兜底（§4）；
 # - 有线链路/读不到信号 → 链路 up 即视为满信号。
 DEFAULT_BATTERY_WHEN_UNKNOWN_PCT = 100.0
+# 无温度传感器时按「正常温度」回填 40℃。该值**刻意低于** ThresholdCalibrator 的温度安全
+# 夹取下界 TEMPERATURE_THRESHOLD_MIN=60（校准出的 max_temperature 阈值永远 ≥60），从而
+# 无传感器设备在路由侧永远落入「温度安全」区间，与「假设正常温度、热降频由折扣 EMA 兜底」一致。
 DEFAULT_TEMPERATURE_WHEN_UNKNOWN_C = 40.0
 DEFAULT_SIGNAL_WHEN_UNKNOWN = 1.0
 
@@ -479,6 +482,8 @@ MEMORY_THRESHOLD_MIN = 1.0
 MEMORY_THRESHOLD_MAX = 8.0
 BATTERY_THRESHOLD_MIN = 10.0
 BATTERY_THRESHOLD_MAX = 30.0
+# 温度阈值安全夹取区间 [60, 95]：与 DEFAULT_TEMPERATURE_WHEN_UNKNOWN_C=40 的关系见其注释
+# （无传感器设备的 40℃ 恒低于该下界 → 恒判安全）。
 TEMPERATURE_THRESHOLD_MIN = 60.0
 TEMPERATURE_THRESHOLD_MAX = 95.0
 LOAD_THRESHOLD_MIN = 0.5

@@ -124,9 +124,13 @@ def score_models(
     ids = list(model_ids) if model_ids is not None else list(TIER_MODEL_IDS)
     features = route_features(record, ids, skill_profile, prev_correct=prev_correct, lam=lam)
     x = torch.tensor([features[m] for m in ids], dtype=torch.float32)
+    training = model.training
     model.eval()
-    with torch.no_grad():
-        scores = model(x)
+    try:
+        with torch.no_grad():
+            scores = model(x)
+    finally:
+        model.train(training)  # 打分不改变调用方的 train/eval 状态（ScoreNet 无 dropout/BN，但保留约定）
     scores_by_id = {ids[i]: float(scores[i].item()) for i in range(len(ids))}
     order = sorted(range(len(ids)), key=lambda i: -scores[i].item())
     return [ids[i] for i in order], scores_by_id
@@ -453,9 +457,9 @@ def evaluate_routing_seed(
     records: Mapping[str, dict],
     *,
     seed: int,
-    train_frac: float = 0.8,
-    epochs: int = 200,
-    lr: float = 0.05,
+    train_frac: float = train.DEFAULT_TRAIN_FRAC,
+    epochs: int = train.DEFAULT_EPOCHS,
+    lr: float = train.DEFAULT_LR,
     w_q: float = train.W_Q,
     w_d: float = train.W_D,
 ) -> RoutingSeedResult:
@@ -529,9 +533,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description="工单⑦ TwinRouterBench 端到端路由评估（打分→实例选择→执行 + §9 指标）。",
     )
     parser.add_argument("--seeds", default="0,1,2,3,4", help="逗号分隔的随机种子（多种子 + 标准差）。")
-    parser.add_argument("--epochs", type=int, default=200, help="训练轮数。")
-    parser.add_argument("--lr", type=float, default=0.05, help="Adam 学习率。")
-    parser.add_argument("--train-frac", type=float, default=0.8, help="held-out 训练占比。")
+    parser.add_argument("--epochs", type=int, default=train.DEFAULT_EPOCHS, help="训练轮数。")
+    parser.add_argument("--lr", type=float, default=train.DEFAULT_LR, help="Adam 学习率。")
+    parser.add_argument("--train-frac", type=float, default=train.DEFAULT_TRAIN_FRAC, help="held-out 训练占比。")
     parser.add_argument("--w-q", type=float, default=train.W_Q, help="质量权重 w_q。")
     parser.add_argument("--w-d", type=float, default=train.W_D, help="时延权重 w_d。")
     parser.add_argument("--runs-path", default=None, help="runs.jsonl 路径（默认走 scoring_pipeline）。")

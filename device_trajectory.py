@@ -31,17 +31,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import routing_eval
 from agent import Agent, InstanceSelector
+from common import default_cache_path, utc_now_iso
 from interfaces import Context, ModelExecutor, RemoteChannel
 from router import ScoreNet
+from train import DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_SEED
 
 # 环境变量：覆盖 device_trajectories.jsonl 默认落盘路径（仓库外，不进 git）。
 TRAJECTORY_ENV = "AGENTROUTER_DEVICE_TRAJECTORY_PATH"
@@ -55,18 +55,10 @@ TOKENS_PER_CHAR = 4
 DEFAULT_CANDIDATE_IDS: tuple[str, ...] = routing_eval.TIER_MODEL_IDS
 
 
-def utc_now_iso() -> str:
-    """当前 UTC 时间的 ISO 字符串（轨迹采集时间戳）。"""
-    return datetime.now(timezone.utc).isoformat()
-
-
 def default_trajectory_path() -> Path:
     """``device_trajectories.jsonl`` 默认路径：``AGENTROUTER_DEVICE_TRAJECTORY_PATH`` 或
     ``~/.cache/agentrouter/device_trajectories.jsonl``。"""
-    override = os.environ.get(TRAJECTORY_ENV)
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".cache" / "agentrouter" / "device_trajectories.jsonl"
+    return default_cache_path(TRAJECTORY_ENV, "device_trajectories.jsonl")
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -173,6 +165,16 @@ def step_to_dict(step: DeviceTrajectoryStep) -> dict[str, Any]:
     }
 
 
+def _int_or_none(value: Any) -> int | None:
+    """把 ``value`` 强转 int（容忍 ``None``）；解析失败返回 ``None``（反序列化容错）。"""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def step_from_dict(data: Mapping[str, Any]) -> DeviceTrajectoryStep:
     scores = data.get("scores") or {}
     observations = data.get("observations") or {}
@@ -190,7 +192,7 @@ def step_from_dict(data: Mapping[str, Any]) -> DeviceTrajectoryStep:
         observations={
             str(k): observation_from_dict(v) for k, v in observations.items()
         },
-        total_steps=data.get("total_steps"),
+        total_steps=_int_or_none(data.get("total_steps")),
         collected_at=str(data.get("collected_at") or ""),
     )
 
@@ -372,11 +374,7 @@ class DeviceTrajectoryCollector:
                     continue
                 observations[m] = self._observe_candidate(record, ctx, m, device_id)
 
-        total_steps = record.get("total_steps")
-        try:
-            total_steps_i = int(total_steps) if total_steps is not None else None
-        except (TypeError, ValueError):
-            total_steps_i = None
+        total_steps_i = _int_or_none(record.get("total_steps"))
 
         step = DeviceTrajectoryStep(
             instance_id=_instance_id_of(record),
@@ -495,9 +493,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state", default=None, help="路由 score 网络 state_dict 路径（M1 训练产物；缺失则从 M1 数据训练）。")
     parser.add_argument("--runs-path", default=None, help="runs.jsonl 路径（默认走 scoring_pipeline）。")
     parser.add_argument("--verdicts-path", default=None, help="verdicts.jsonl 路径（默认走 evaluator）。")
-    parser.add_argument("--epochs", type=int, default=200, help="路由 score 网络训练轮数（离线，秒级）。")
-    parser.add_argument("--lr", type=float, default=0.05, help="score 网络学习率。")
-    parser.add_argument("--seed", type=int, default=0, help="score 网络训练随机种子。")
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS, help="路由 score 网络训练轮数（离线，秒级）。")
+    parser.add_argument("--lr", type=float, default=DEFAULT_LR, help="score 网络学习率。")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="score 网络训练随机种子。")
     parser.add_argument("--observe-all", action="store_true", help="采集其余候选档，凑齐 answer_table[prefix][model_id]（训练数据集必需）。")
     parser.add_argument("--no-resume", action="store_true", help="无视已落盘轨迹，从头重采（会重复跑设备）。")
     parser.add_argument(
