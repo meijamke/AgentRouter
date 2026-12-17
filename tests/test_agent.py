@@ -221,7 +221,7 @@ def test_lock_lease_timeout_releases():
 def test_release_unlocks_without_marking_failed():
     selector = InstanceSelector(FakeRegistry(make_device("device-a", MODEL_WEAK)))
     selector.select([MODEL_WEAK])  # 锁住
-    selector.release("device-a")
+    selector.release_instance(Selection(MODEL_WEAK, "device-a"))
 
     assert selector.select([MODEL_WEAK]).device_id == "device-a"
 
@@ -233,7 +233,7 @@ def test_mark_failed_excludes_device_this_round():
     )
     selector = InstanceSelector(registry)
     selector.select([MODEL_WEAK])  # 锁住 device-a
-    selector.mark_failed("device-a")
+    selector.mark_instance_failed(Selection(MODEL_WEAK, "device-a"))
 
     assert selector.select([MODEL_WEAK]).device_id == "device-b"
 
@@ -241,7 +241,7 @@ def test_mark_failed_excludes_device_this_round():
 def test_reset_clears_failed_and_locks():
     selector = InstanceSelector(FakeRegistry(make_device("device-a", MODEL_WEAK)))
     selector.select([MODEL_WEAK])
-    selector.mark_failed("device-a")
+    selector.mark_instance_failed(Selection(MODEL_WEAK, "device-a"))
     assert selector.select([MODEL_WEAK]).is_cloud  # 失败后被排除
 
     selector.reset()

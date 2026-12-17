@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -116,9 +117,9 @@ def retrain_from_steps(
     w_q: float = W_Q,
     w_d: float = W_D,
     lam: float = 1.0,
-    epochs: int = 200,
-    lr: float = 0.05,
-    seed: int = 0,
+    epochs: int = train.DEFAULT_EPOCHS,
+    lr: float = train.DEFAULT_LR,
+    seed: int = train.DEFAULT_SEED,
 ) -> tuple[ScoreNet, list[train.Query], dict[str, dict[str, float]]]:
     """真实设备轨迹 → 复用 :mod:`train` 重训 score 网络（不新写训练器）。
 
@@ -262,9 +263,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--trajectories", default=None, help=f"设备轨迹 JSONL 路径（默认 {default_trajectory_path()}）。")
     parser.add_argument("--seeds", default="0,1,2,3,4", help="逗号分隔随机种子（多种子 + 标准差）。")
-    parser.add_argument("--epochs", type=int, default=200, help="重训轮数。")
-    parser.add_argument("--lr", type=float, default=0.05, help="Adam 学习率。")
-    parser.add_argument("--train-frac", type=float, default=0.8, help="held-out 训练占比。")
+    parser.add_argument("--epochs", type=int, default=train.DEFAULT_EPOCHS, help="重训轮数。")
+    parser.add_argument("--lr", type=float, default=train.DEFAULT_LR, help="Adam 学习率。")
+    parser.add_argument("--train-frac", type=float, default=train.DEFAULT_TRAIN_FRAC, help="held-out 训练占比。")
     parser.add_argument("--w-q", type=float, default=W_Q, help="质量权重 w_q。")
     parser.add_argument("--w-d", type=float, default=W_D, help="时延权重 w_d。")
     parser.add_argument("--baseline-state", default=None, help="M1 TwinRouterBench 版 score 网络 state_dict（对照基线）。")
@@ -302,9 +303,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     seeds = [int(s) for s in args.seeds.split(",") if s.strip() != ""]
     if not seeds:
-        print("种子列表不能为空；请用 --seeds 0,1,2,... 提供至少一个随机种子。")
+        print("--seeds 解析为空：至少给一个随机种子。", file=sys.stderr)
         return 1
-
     baseline = _load_or_train_baseline(args)
 
     print(f"设备轨迹步数      : {len(steps)}")

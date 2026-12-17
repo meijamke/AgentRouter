@@ -37,40 +37,39 @@ def main() -> int:
     local.registry.discover()
     neighbors = {s.device_id: s for s in local.registry.query()}
 
-    ranked = list(EDGE_DEVICE_PROFILES.values())  # router 输出画像 id（弱→中→强）
-    selector, agent = wire_edge_agent(local)
-
-    selection = selector.select(ranked, _CTX)
+    # router 输出画像 id 排序（弱→中→强）：显式按档位序列列出，不依赖 EDGE_DEVICE_PROFILES 插入序。
+    ranked = [EDGE_DEVICE_PROFILES[d] for d in ("device-weak", "device-medium", "device-strong")]
+    _, agent = wire_edge_agent(local)
 
     print(f"端侧推理端点: {edge_base_url()}")
     print(f"星闪发现邻居: {sorted(neighbors)}")
     print(f"router 画像排序: {ranked}")
-    print(
-        f"实例选择: {(selection.model_id, selection.device_id)}"
-        f"{'（本地无候选 → 上云兜底，非端侧路由）' if selection.is_cloud else ''}"
-    )
+
+    try:
+        # 用 agent.run 返回的**实际执行**选择回填，不预选打印再重选（避免错标换机/上云兜底）。
+        selection, (output, latency_ms) = agent.run(ranked, _CTX)
+    except Exception as exc:  # noqa: BLE001 - 冒烟脚本如实打印失败原因
+        print(f"[fail] 端侧路由失败: {exc}")
+        return 1
 
     if selection.is_cloud:
+        print("实例选择: 上云兜底（本地无候选，非端侧路由）")
         print("[fail] 未命中远程端侧设备，无法验收「端侧路由」")
         return 1
 
     selected_device = selection.device_id
     assert selected_device is not None
-    try:
-        _, (output, latency_ms) = agent.run(ranked, _CTX)
-        local_model = EDGE_DEVICE_MODELS[selected_device]
-        print(
-            f"[ok] 端侧路由: {selected_device} 经星闪直连，本地 {local_model} 真实推理"
-            f"（{latency_ms:.0f}ms）: {output}"
-        )
-        print(
-            "说明: 星闪直连走 M3-② 组网控制流（发现/认证/直连/交换）；"
-            "真射频 M3 后期接，此处不造假成功。"
-        )
-        return 0
-    except Exception as exc:  # noqa: BLE001 - 冒烟脚本如实打印失败原因
-        print(f"[fail] 端侧路由失败: {exc}")
-        return 1
+    local_model = EDGE_DEVICE_MODELS[selected_device]
+    print(f"实例选择: {(selection.model_id, selection.device_id)}")
+    print(
+        f"[ok] 端侧路由: {selected_device} 经星闪直连，本地 {local_model} 真实推理"
+        f"（{latency_ms:.0f}ms）: {output}"
+    )
+    print(
+        "说明: 星闪直连走 M3-② 组网控制流（发现/认证/直连/交换）；"
+        "真射频 M3 后期接，此处不造假成功。"
+    )
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover - 冒烟脚本入口

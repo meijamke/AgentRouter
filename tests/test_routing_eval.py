@@ -322,3 +322,40 @@ def test_mean_std():
     assert mean == 3.0
     assert abs(std - math.sqrt(2.0)) < 1e-9  # 样本标准差 ÷(n−1)，非总体 ÷n（m4）
     assert math.isnan(routing_eval._mean_std([])[0])
+
+
+# ---------------------------------------------------------------- λ≠1（code-review T4）
+
+def test_route_features_populates_non_default_lambda():
+    feats = routing_eval.route_features(_record("p"), TIERS, {}, lam=0.5)
+    for vec in feats.values():
+        assert len(vec) == INPUT_DIM
+        assert vec[-1] == 0.5
+
+
+def test_score_models_accepts_non_default_lambda():
+    model = ScoreNet()
+    order, scores = routing_eval.score_models(model, _record("p"), {}, lam=2.0)
+    assert sorted(order) == sorted(TIERS)
+    assert set(scores) == set(TIERS)
+
+
+def test_run_route_accepts_non_default_lambda():
+    model = ScoreNet()
+    selector = InstanceSelector(StaticDeviceRegistry())
+    calls: list[tuple[str, str, str]] = []
+
+    class _FakeChannel:
+        def call(self, device_id: str, model_id: str, ctx):
+            calls.append((device_id, model_id, ctx))
+            return ("out", 3.0)
+
+    class _NoCloud:
+        def execute(self, model_id: str, ctx):
+            raise AssertionError("本地候选充足，不该上云")
+
+    result = routing_eval.run_route(
+        model, _record("p"), {}, selector, _FakeChannel(), _NoCloud(), lam=0.25
+    )
+    assert len(result.ranked) == 3
+    assert result.selected_model_id == result.ranked[0]

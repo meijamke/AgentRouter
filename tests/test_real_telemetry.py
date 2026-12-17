@@ -20,6 +20,7 @@ import pytest
 from agent import InstanceSelector
 from interfaces import DeviceState
 from real_env import EDGE_DEVICE_PROFILES
+import real_telemetry
 from real_telemetry import (
     DEFAULT_BATTERY_WHEN_UNKNOWN_PCT,
     DEFAULT_SIGNAL_WHEN_UNKNOWN,
@@ -513,3 +514,58 @@ def test_calibrated_thresholds_filter_an_unavailable_device():
     registry.discover()
     selection = selector.select([EDGE_DEVICE_PROFILES["device-strong"]], "ctx")
     assert selection.is_cloud is True  # 唯一候选（device-strong）超负载 → 上云
+
+
+# ---------------------------------------------------------------- 边界（T7）
+
+def test_read_wlan_signal_parses_netsh_output(monkeypatch):
+    class _Proc:
+        returncode = 0
+        stdout = "    Signal             : 90%\n    Receive rate (Mbps) : 120\n"
+
+    monkeypatch.setattr(real_telemetry.subprocess, "run", lambda *a, **k: _Proc())
+    assert real_telemetry._read_wlan_signal() == 0.9
+
+
+def test_read_wlan_signal_no_signal_line_returns_none(monkeypatch):
+    class _Proc:
+        returncode = 0
+        stdout = "    Name               : WLAN\n"
+
+    monkeypatch.setattr(real_telemetry.subprocess, "run", lambda *a, **k: _Proc())
+    assert real_telemetry._read_wlan_signal() is None
+
+
+def test_read_wlan_signal_nonzero_returncode_returns_none(monkeypatch):
+    class _Proc:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(real_telemetry.subprocess, "run", lambda *a, **k: _Proc())
+    assert real_telemetry._read_wlan_signal() is None
+
+
+def test_percentile_single_value():
+    # nearest-rank 百分位 n=1：任何 q 都落在唯一元素上。
+    assert real_telemetry._percentile([5.0], 0.1) == 5.0
+    assert real_telemetry._percentile([5.0], 0.5) == 5.0
+    assert real_telemetry._percentile([5.0], 0.99) == 5.0
+
+
+def test_discount_ema_measured_zero_returns_zero_ratio():
+    # 实测输出速度 0 → ratio 0（不崩、不为负）。
+    ema = DiscountEMA(standard_tps=lambda m: 10.0)
+    assert ema.set_initial("d", "m", 0.0) == 0.0
+
+
+def test_discount_ema_standard_nonpositive_returns_default():
+    # 画像标准速度 ≤ 0 → 回退默认折扣 1.0，避免除零/负比。
+    ema = DiscountEMA(standard_tps=lambda m: 0.0)
+    assert ema.set_initial("d", "m", 100.0) == 1.0
+
+
+def test_live_registry_query_before_heartbeat_skips():
+    # query() 未 heartbeat → 无快照设备被跳过（m16），返回空而非 KeyError 击穿。
+    collector = TelemetryCollector({"device-weak": _FixedSource(_sample("device-weak"))})
+    registry = LiveDeviceRegistry(collector, EDGE_DEVICE_PROFILES)
+    assert registry.query() == []

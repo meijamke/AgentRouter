@@ -587,9 +587,10 @@ def load_gsm8k_rows(path: Path | str) -> list[dict[str, Any]]:
             answer = row.get("answer") or ""
             if not question:
                 raise ValueError(f"{path}:{lineno} 缺 question 字段")
+            # record_id 用「实际记录序数」而非物理行号：跳过空行后 id 仍连续稳定。
             records.append(
                 {
-                    "record_id": f"{GSM8K_BENCHMARK}__{lineno}",
+                    "record_id": f"{GSM8K_BENCHMARK}__{len(records) + 1}",
                     "benchmark": GSM8K_BENCHMARK,
                     "messages": [{"role": "user", "content": str(question)}],
                     "reference_answer": str(answer),

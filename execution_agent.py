@@ -41,6 +41,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -187,18 +188,33 @@ class ExecutionError(RuntimeError):
     """本地执行失败（clone/apply/install/test 的运行时错误），带结构化原因。"""
 
 
+# 各步骤的超时/输出上限常量（秒，集中口径，code-review e4）。clone/浅拉取的较长硬超时
+# 单独见 GIT_CLONE_TIMEOUT_S（下方 git clone 镜像段）；这里覆盖 git 轻操作 / venv / pytest /
+# 单条 swebench 整体链路。
+GIT_VERSION_TIMEOUT_S = 15.0        # git --version 探活
+GIT_OP_TIMEOUT_S = 60.0             # git init / remote add / config 等轻操作
+GIT_CHECKOUT_TIMEOUT_S = 300.0      # 浅拉取后 checkout 单个 base_commit
+GIT_APPLY_TIMEOUT_S = 120.0         # git apply --check / apply
+VENV_CREATE_TIMEOUT_S = 300.0       # python -m venv
+PYTEST_VERSION_TIMEOUT_S = 120.0    # pytest --version 探活
+SWEBENCH_RUN_TIMEOUT_S = 1800.0     # 单条 swebench 链路整体超时
+CMD_MAX_OUTPUT_DEFAULT = 4000       # _run_cmd 默认 stdout/stderr 上限（保留末尾）
+DJANGO_LOG_MAX_OUTPUT = 8_000_000   # django 整模块测试日志（需保留前部，调大到近无损）
+
+
 def _run_cmd(
     args: Sequence[str],
     *,
     cwd: Path | str | None = None,
     timeout: float,
     env: Mapping[str, str] | None = None,
-    max_output: int = 4000,
+    max_output: int = CMD_MAX_OUTPUT_DEFAULT,
 ) -> dict[str, Any]:
     """用参数列表跑一个外部命令，**绝不走 shell**；捕获输出并带上限。
 
     返回 ``{exit, stdout, stderr, timed_out}``；stdout/stderr 各截断到 ``max_output``
-    字符以免把日志塞爆 verdicts（跑测试需要完整日志解析的调用会调大该值）。超时/找不到
+    字符以免把日志塞爆 verdicts——截断**保留末尾**（``[-max_output:]``，丢弃前部）；
+    需要保留日志前部（如 django 整模块日志解析）的调用方调大 ``max_output``。超时/找不到
     命令统一抛 :class:`ExecutionError`。
     """
     try:
@@ -286,7 +302,7 @@ def _ensure_git() -> str:
     """确认 git 可用并返回其路径（无 git → 明确报错）。"""
     git = os.environ.get("AGENTROUTER_GIT_BIN", "git")
     try:
-        result = _run_cmd([git, "--version"], timeout=15)
+        result = _run_cmd([git, "--version"], timeout=GIT_VERSION_TIMEOUT_S)
     except ExecutionError as exc:
         raise ExecutionError(f"git 不可用：{exc}") from exc
     if result["exit"] != 0:
@@ -514,16 +530,39 @@ def _parse_install_command(command: str) -> list[str] | None:
 
     只认 ``python -m pip install ...`` / ``pip install ...``（含 ``-e .`` /
     ``-r requirements.txt`` 等 pip 参数），其余一律不执行（不跑任意 shell）。
+    用 ``shlex`` 做 POSIX 分词，正确识别带引号参数（如 ``pip install -e '.[dev]'``）；
+    引号不闭合等非法形态返回 ``None``。
     """
     text = (command or "").strip()
     if not text:
         return []
-    tokens = text.split()
-    if tokens[0] == "python" and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pip":
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        return None
+    if tokens and tokens[0] == "python" and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pip":
         return ["python", "-m", "pip", *tokens[3:]]
-    if tokens[0] in ("pip", "pip3") and len(tokens) >= 2 and tokens[1] == "install":
+    if tokens and tokens[0] in ("pip", "pip3") and len(tokens) >= 2 and tokens[1] == "install":
         return ["python", "-m", "pip", *tokens[1:]]
     return None
+
+
+def _write_patch_to_temp(patch: str) -> Path:
+    """把 patch 写到临时 ``.diff`` 文件并补尾换行，返回路径（调用方负责删除）。
+
+    ``newline="\\n"``：Windows 文本模式默认把写入的 ``\\n`` 翻成 ``\\r\\n``，会污染 patch
+    导致 ``git apply`` 上下文对不上（"patch does not apply"）。这里强制只写 LF；不带结尾
+    换行的最后一行会进 "corrupt patch"，补一个换行再交给 ``git apply``。
+    """
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
+    ) as f:
+        f.write(patch)
+        if not patch.endswith("\n"):
+            f.write("\n")
+        return Path(f.name)
 
 
 def git_apply_check(
@@ -531,7 +570,7 @@ def git_apply_check(
     repo_dir: Path | str,
     patch: str,
     *,
-    timeout: float = 120.0,
+    timeout: float = GIT_APPLY_TIMEOUT_S,
 ) -> tuple[bool, str]:
     """在 ``repo_dir`` 上跑 ``git apply --check``（参数列表，不 shell）。
 
@@ -539,19 +578,7 @@ def git_apply_check(
     可直接回喂 LLM 做「纠正」。不在此处做 unified-diff 格式校验（调用方先
     :func:`validate_unified_diff`）。
     """
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
-    ) as f:
-        # newline="\n"：Windows 文本模式默认把写入的 \n 翻成 \r\n，会污染 patch 导致
-        # git apply --check 上下文对不上（"patch does not apply"）。这里强制只写 LF。
-        f.write(patch)
-        if not patch.endswith("\n"):
-            # extract_unified_diff 会 strip 掉结尾换行，而 `git apply` 对不带结尾换行的
-            # 最后一行进 "corrupt patch" 报错——补一个换行再校验。
-            f.write("\n")
-        patch_path = f.name
+    patch_path = _write_patch_to_temp(patch)
     try:
         check = _run_cmd([git, "-C", str(repo_dir), "apply", "--check", patch_path], timeout=timeout)
         if check["exit"] == 0:
@@ -559,7 +586,7 @@ def git_apply_check(
         detail = ((check["stderr"] or check["stdout"]) or "").strip()
         return False, detail[-1000:]
     finally:
-        Path(patch_path).unlink(missing_ok=True)
+        patch_path.unlink(missing_ok=True)
 
 
 class SwebenchLocalEvaluator:
@@ -586,7 +613,7 @@ class SwebenchLocalEvaluator:
         patch: str,
         work_dir: Path | str,
         *,
-        timeout_s: float = 1800.0,
+        timeout_s: float = SWEBENCH_RUN_TIMEOUT_S,
         system_site_packages: bool = False,
         python: str | None = None,
         confirm_unsafe: bool = False,
@@ -636,6 +663,8 @@ class SwebenchLocalEvaluator:
             )
         except ExecutionError as exc:
             return ExecutionVerdict(None, method, f"本地执行失败：{exc}", evidence)
+        except Exception as exc:  # noqa: BLE001 - 其余异常（OSError/权限/非法 argv/依赖缺失等）同样判不了，不击穿调用方
+            return ExecutionVerdict(None, method, f"执行异常：{exc!r}", evidence)
 
     # ---- 内部步骤 ----
 
@@ -693,14 +722,14 @@ class SwebenchLocalEvaluator:
         会因为上下文行尾不一致而报「patch does not apply」。
         """
         steps = [
-            ([self.git, "init", "--quiet", str(repo_dir)], 60),
-            ([self.git, "-C", str(repo_dir), "remote", "add", "origin", url], 60),
-            ([self.git, "-C", str(repo_dir), "config", "core.autocrlf", "false"], 60),
+            ([self.git, "init", "--quiet", str(repo_dir)], GIT_OP_TIMEOUT_S),
+            ([self.git, "-C", str(repo_dir), "remote", "add", "origin", url], GIT_OP_TIMEOUT_S),
+            ([self.git, "-C", str(repo_dir), "config", "core.autocrlf", "false"], GIT_OP_TIMEOUT_S),
             (
                 [self.git, "-C", str(repo_dir), "fetch", "--quiet", "--depth", "1", "origin", base_commit],
                 GIT_CLONE_TIMEOUT_S,
             ),
-            ([self.git, "-C", str(repo_dir), "checkout", "--quiet", base_commit], 300),
+            ([self.git, "-C", str(repo_dir), "checkout", "--quiet", base_commit], GIT_CHECKOUT_TIMEOUT_S),
         ]
         for args, timeout in steps:
             try:
@@ -726,23 +755,14 @@ class SwebenchLocalEvaluator:
         ok, detail = git_apply_check(self.git, repo_dir, patch)
         if not ok:
             raise ExecutionError(f"{label} git apply --check 失败：{detail[:400]}")
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".diff", delete=False, encoding="utf-8", newline="\n"
-        ) as f:
-            # newline="\n"：避免 Windows 文本模式把 \n 翻成 \r\n 污染 patch。
-            f.write(patch)
-            if not patch.endswith("\n"):
-                f.write("\n")
-            patch_path = f.name
+        patch_path = _write_patch_to_temp(patch)
         try:
-            applied = _run_cmd([self.git, "-C", str(repo_dir), "apply", patch_path], timeout=120)
+            applied = _run_cmd([self.git, "-C", str(repo_dir), "apply", patch_path], timeout=GIT_APPLY_TIMEOUT_S)
             if applied["exit"] != 0:
                 raise ExecutionError(f"{label} git apply 失败：{applied['stderr'][:400]}")
             evidence[label] = "ok"
         finally:
-            Path(patch_path).unlink(missing_ok=True)
+            patch_path.unlink(missing_ok=True)
 
     def _setup_venv(
         self,
@@ -758,7 +778,7 @@ class SwebenchLocalEvaluator:
         if system_site_packages:
             args.append("--system-site-packages")
         # venv 创建无需网络；剥密钥 + 禁网（尽力而为），不给不受信 patch 从此处继承凭据/代理。
-        made = _run_cmd(args, timeout=300, env=exec_subprocess_env(network=False))
+        made = _run_cmd(args, timeout=VENV_CREATE_TIMEOUT_S, env=exec_subprocess_env(network=False))
         if made["exit"] != 0:
             raise ExecutionError(f"创建 venv 失败：{made['stderr'][:300]}")
         vpy = venv / ("Scripts" if os.name == "nt" else "bin") / "python"
@@ -784,7 +804,7 @@ class SwebenchLocalEvaluator:
         # 保证 pytest 可用（官方镜像里预装；本地 venv 不带，需显式装）。
         ensure_pytest = _run_cmd(
             [str(vpy), "-m", "pytest", "--version"],
-            timeout=120,
+            timeout=PYTEST_VERSION_TIMEOUT_S,
             env=exec_subprocess_env(network=False),
         )
         if ensure_pytest["exit"] != 0:
@@ -849,7 +869,7 @@ class SwebenchLocalEvaluator:
                 [str(vpy), "tests/runtests.py", "--verbosity", "2", directive],
                 cwd=repo_dir,
                 timeout=timeout_s,
-                max_output=8_000_000,  # django 整个测试模块日志可达几十 KB，截 4000 会漏掉前部 label
+                max_output=DJANGO_LOG_MAX_OUTPUT,  # django 整个测试模块日志可达几十 KB，截 4000 会漏掉前部 label
                 env=exec_subprocess_env(network=False),
             )
             status.update(_parse_django_log(r["stdout"]))
@@ -965,9 +985,11 @@ class BfclLocalChecker:
     ) -> ExecutionVerdict:
         """对一名候选的多轮 ``tool_calls`` 执行 BFCL 状态机并跑官方 checker。
 
-        ``entry`` / ``ground_truth`` 是 materialize 出的 BFCL 记录（含 ``function`` /
-        ``question`` / ``initial_config`` / ``involved_classes``）。缺数据或缺包时返回
-        ``correct=None`` + 原因。
+        ``tool_calls_by_turn`` 是**按轮次**组织的结构化调用（外层一轮、内层该轮的
+        tool_calls 列表），必须与 ``ground_truth`` 及 ``entry["question"]`` 的轮数一致，
+        否则多轮任务会被压成单轮 / 空轮，官方 checker 恒判错（M8）。``entry`` /
+        ``ground_truth`` 是 materialize 出的 BFCL 记录（含 ``function`` / ``question`` /
+        ``initial_config`` / ``involved_classes``）。缺数据或缺包时返回 ``correct=None`` + 原因。
         """
         method = "bfcl_official_state_response_irrelevance"
         try:
@@ -981,6 +1003,24 @@ class BfclLocalChecker:
         for required in ("question", "initial_config", "involved_classes", "id"):
             if required not in entry:
                 return ExecutionVerdict(None, method, f"BFCL entry 缺必需字段：{required}")
+
+        # 轮数对齐：tool_calls_by_turn / ground_truth / entry["question"] 三者轮数必须一致，
+        # 否则会把多轮任务压成空轮，multi_turn_checker 恒判 False/异常（M8 根因）。
+        turn_count = len(tool_calls_by_turn)
+        if turn_count == 0:
+            return ExecutionVerdict(None, method, "无结构化 tool_calls（前置：传 tools 让 LLM 按轮出 tool_calls）")
+        if turn_count != len(ground_truth):
+            return ExecutionVerdict(
+                None,
+                method,
+                f"BFCL tool_calls 轮数（{turn_count}）与 ground_truth 轮数（{len(ground_truth)}）不匹配",
+            )
+        if turn_count != len(entry["question"]):
+            return ExecutionVerdict(
+                None,
+                method,
+                f"BFCL tool_calls 轮数（{turn_count}）与任务轮数（{len(entry['question'])}）不匹配",
+            )
 
         try:
             from bfcl_eval.model_handler.utils import convert_to_tool
@@ -996,7 +1036,9 @@ class BfclLocalChecker:
             allowed = {(item.get("function", item))["name"] for item in functions}
 
             namespace = "trb_static_" + uuid.uuid4().hex
-            results: list[list[list[str]]] = [[] for _ in entry["question"]]
+            # results 按轮数（已与 ground_truth/question 对齐）建，逐轮写入；enumerate 索引
+            # 恒在界内，不会因 tool_calls 轮数超过任务轮数而 IndexError 击穿。
+            results: list[list[list[str]]] = [[] for _ in range(turn_count)]
             for turn, calls in enumerate(tool_calls_by_turn):
                 try:
                     decoded = decode_bfcl_calls(calls, allowed)
@@ -1011,9 +1053,6 @@ class BfclLocalChecker:
                     long_context=any(w in entry["id"] for w in ("long_context", "composite")),
                 )
                 results[turn].append(decoded)
-
-            if len(ground_truth) != len(results):
-                return ExecutionVerdict(None, method, "BFCL ground-truth 轮数与任务不匹配")
 
             state = multi_turn_checker(
                 results, ground_truth, __import__("copy").deepcopy(dict(entry)), entry["id"].rsplit("_", 1)[0], namespace + "_score"
@@ -1148,18 +1187,24 @@ def judge_execution(
     record: Mapping[str, Any] | None = None,
     raw_output: str = "",
     tool_calls: Sequence[Mapping[str, Any]] = (),
+    tool_calls_by_turn: Sequence[Sequence[Mapping[str, Any]]] | None = None,
     patch: str | None = None,
     work_dir: Path | str | None = None,
     **kwargs: Any,
 ) -> ExecutionVerdict:
-    """按 workload 分派本地真执行；缺前置条件时返回 ``correct=None`` + 原因。"""
+    """按 workload 分派本地真执行；缺前置条件时返回 ``correct=None`` + 原因。
+
+    ``tool_calls`` 是**单轮扁平**形态（一次 API 响应里的 tool_calls 列表）；
+    ``tool_calls_by_turn`` 是多轮任务的**按轮次**形态（内层每轮一个 list）。BFCL 多轮
+    判分必须用 ``tool_calls_by_turn``，否则会把多轮压成单轮永远判错（M8）。
+    """
     benchmark = str(benchmark).lower()
     if benchmark == "swebench":
         return _judge_swebench(record, patch or raw_output, work_dir, **kwargs)
     if benchmark == "bfcl":
-        return _judge_bfcl(record, tool_calls, **kwargs)
+        return _judge_bfcl(record, tool_calls, tool_calls_by_turn, **kwargs)
     if benchmark == "pinchbench":
-        return _judge_pinchbench(record, raw_output, **kwargs)
+        return _judge_pinchbench(record, **kwargs)
     return ExecutionVerdict(None, f"{benchmark}_unknown_execution", f"未知执行型 workload：{benchmark!r}")
 
 
@@ -1191,6 +1236,7 @@ def _judge_swebench(
 def _judge_bfcl(
     record: Mapping[str, Any] | None,
     tool_calls: Sequence[Mapping[str, Any]],
+    tool_calls_by_turn: Sequence[Sequence[Mapping[str, Any]]] | None = None,
     **kwargs: Any,
 ) -> ExecutionVerdict:
     method = "bfcl_official_state_response_irrelevance"
@@ -1202,16 +1248,21 @@ def _judge_bfcl(
             method,
             "question_bank 行缺 BFCL ground_truth / initial_config；需 materialize bfcl-eval entry（bfcl_eval.utils.load_dataset_entry）",
         )
-    if not tool_calls:
+    # 多轮任务必须按轮传入（tool_calls_by_turn）；兼容旧的单轮扁平调用形态。
+    turns = (
+        tuple(list(t) for t in tool_calls_by_turn)
+        if tool_calls_by_turn is not None
+        else (list(tool_calls),)
+    )
+    if not any(turns):
         return ExecutionVerdict(None, method, "无结构化 tool_calls（前置：传 tools 让 LLM 出 tool_calls）")
     return BfclLocalChecker().execute_and_check(
-        record, tuple(list(t) for t in record["ground_truth"]), [list(tool_calls)]
+        record, tuple(list(t) for t in record["ground_truth"]), turns
     )
 
 
 def _judge_pinchbench(
     record: Mapping[str, Any] | None,
-    raw_output: str,
     **kwargs: Any,
 ) -> ExecutionVerdict:
     method = "pinchbench_official_grader_threshold"
@@ -1252,7 +1303,7 @@ def _build_parser() -> argparse.ArgumentParser:
     swe.add_argument("patch", help="candidate patch 文件路径，或 '-' 从 stdin 读。")
     swe.add_argument("--data-file", default=None, help="materialized 实例 JSONL（缺省走 HF materialize）。")
     swe.add_argument("--work-dir", default=None, help=f"工作目录（默认 {default_exec_work_dir()}）。")
-    swe.add_argument("--timeout", type=float, default=1800.0, help="整体超时秒数。")
+    swe.add_argument("--timeout", type=float, default=SWEBENCH_RUN_TIMEOUT_S, help="整体超时秒数。")
     swe.add_argument(
         "--confirm-unsafe",
         action="store_true",
@@ -1262,7 +1313,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bf = sub.add_parser("bfcl", help="BFCL 官方 checker（需 bfcl-eval + materialized entry）。")
     bf.add_argument("entry_file", help="materialized BFCL entry JSON（含 function/question/initial_config/involved_classes）。")
     bf.add_argument("gt_file", help="materialized BFCL ground_truth JSON。")
-    bf.add_argument("tool_calls_file", help="candidate tool_calls JSON（按轮数组）。")
+    bf.add_argument("tool_calls_file", help="candidate tool_calls JSON（按轮数组：外层一轮，内层该轮的 tool_calls 列表）。")
 
     pc = sub.add_parser("pinchbench", help="PinchBench 官方 grader 阈值。")
     pc.add_argument("score", type=float, help="grader score（0~1）。")
@@ -1278,7 +1329,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         entry = json.loads(Path(args.entry_file).read_text(encoding="utf-8"))
         gt = json.loads(Path(args.gt_file).read_text(encoding="utf-8"))
         calls = json.loads(Path(args.tool_calls_file).read_text(encoding="utf-8"))
-        verdict = BfclLocalChecker().execute_and_check(entry, tuple(list(t) for t in gt), [list(calls)])
+        # tool_calls_file 按轮组织（外层一轮、内层该轮的 tool_calls 列表）；兼容旧的单轮
+        # 扁平形态（顶层直接是 tool_calls 对象列表）——多轮任务必须用前者，否则恒判错（M8）。
+        as_turns = (
+            calls
+            and isinstance(calls, list)
+            and all(isinstance(t, list) for t in calls)
+        )
+        turns = tuple(list(t) for t in calls) if as_turns else (list(calls),)
+        verdict = BfclLocalChecker().execute_and_check(entry, tuple(list(t) for t in gt), turns)
         print(_format_verdict(verdict))
         return 0 if verdict.correct is not None else 1
     if args.command == "pinchbench":

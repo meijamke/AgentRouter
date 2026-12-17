@@ -229,3 +229,15 @@ def test_query_dataclass_shape():
     )
     assert q.model_ids == [WEAK, MED]
     assert len(q.features[WEAK]) == 17
+
+
+# ---------------------------------------------------------------- 候选数不统一训练（T11）
+
+def test_train_score_net_mixed_candidate_counts_else_branch():
+    # 候选数不统一（3 与 2）→ 触发 train_score_net 的「候选数不统一」else 分支（真实数据恒 3）。
+    queries = build_queries(_answer_table(), _records(), {})
+    sizes = {len(q.model_ids) for q in queries}
+    assert sizes == {2, 3}
+
+    model = train.train_score_net(queries, epochs=5, seed=0)
+    assert isinstance(model, train.ScoreNet)

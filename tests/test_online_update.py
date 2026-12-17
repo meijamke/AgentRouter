@@ -22,6 +22,7 @@ import torch
 
 import online_update
 import routing_eval
+import self_credit
 import train
 from online_update import (
     UpdateOutcome,
@@ -105,12 +106,38 @@ def test_soft_correct_clamps_importance_out_of_range():
 
 
 def test_credit_importance_from_record():
+    # M1 修复：credits 非空时优先取连续 credits[0]，不再被 key_steps[0]（布尔）降级。
+    assert credit_importance_from_record({"credits": [0.6], "key_steps": [False]}) == 0.6
+    assert credit_importance_from_record({"credits": [1.0], "key_steps": [False]}) == 1.0
+    assert credit_importance_from_record({"credits": [0.3], "key_steps": [True]}) == 0.3
+    assert credit_importance_from_record({"credits": [1.5], "key_steps": [True]}) == 1.0  # 夹到 1
+    # credits 缺失 → 回退 key_steps[0]（二元信号）。
     assert credit_importance_from_record({"key_steps": [True]}) == 1.0
     assert credit_importance_from_record({"key_steps": [False]}) == 0.0
-    assert credit_importance_from_record({"key_steps": [], "credits": [0.6]}) == 0.6
-    assert credit_importance_from_record({"key_steps": [], "credits": [1.5]}) == 1.0  # 夹到 1
-    assert credit_importance_from_record({"key_steps": [], "credits": None}) == 1.0  # 判不了→全额归因
+    # credits=null 且 key_steps 空 → 全额归因；空记录 → 全额归因。
+    assert credit_importance_from_record({"key_steps": [], "credits": None}) == 1.0
     assert credit_importance_from_record({}) == 1.0
+
+
+def test_credit_regression_credits_first_end_to_end():
+    # code-review M1/T1 跨模块回归：credit_steps → credit_to_dict → credit_importance_from_record，
+    # citations 空（key_steps 全 False）但 credits 非空时，消费端必须取 credits[0]（连续信号）。
+    class _FakeClient:
+        def __init__(self, output: str):
+            self._output = output
+
+        def complete(self, model_id, messages):
+            return SimpleNamespace(status="ok", raw_output=self._output)
+
+    sc = self_credit
+    client = _FakeClient('{"summary": "solved", "citations": [], "credits": [0.6, 0.0, 0.4]}')
+    result = sc.credit_steps(client, "model:deepseek-v4-pro:v1", ["a", "b", "c"])
+    assert result is not None
+    assert result.credits[0] == pytest.approx(0.6)
+    assert result.key_steps == (False, False, False)  # 无 citation → 关键步全 False
+
+    row = sc.credit_to_dict("p1", "model:deepseek-v4-pro:v1", result)
+    assert credit_importance_from_record(row) == pytest.approx(0.6)  # 取 credits[0]，非 key_steps[0]=0
 
 
 # ---------------------------------------------------------------- 时延

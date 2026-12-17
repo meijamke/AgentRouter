@@ -36,7 +36,7 @@ from openai import APITimeoutError, OpenAI
 
 from device_env import ModelExecutionError, UnknownDeviceError
 from interfaces import Context, InferenceResult, ModelExecutor, RemoteChannel
-from scoring_pipeline import ApiClient, ApiResult
+from scoring_pipeline import ApiClient, ApiResult, ctx_to_messages, usage_tokens
 
 # ---------------------------------------------------------------- 端侧端点配置
 
@@ -72,11 +72,6 @@ EDGE_DEVICE_MODELS: dict[str, str] = {
     "device-medium": "qwen3:0.6b",
     "device-strong": "qwen3:0.6b",
 }
-
-
-def _ctx_to_messages(ctx: Context) -> list[dict[str, str]]:
-    """端侧上下文是已组装好的文本，包成单条 user 消息喂给 chat completion（与 M1 一致）。"""
-    return [{"role": "user", "content": ctx}]
 
 
 # ---------------------------------------------------------------- 本地推理客户端
@@ -123,22 +118,8 @@ class LocalApiClient:
 
             choice = response.choices[0]
             message = choice.message
-            # 不同 openai SDK 版本/网关对 usage 字段命名不一，这里都兼容。
-            usage = response.usage
-            input_tokens = 0
-            output_tokens = 0
-            if usage:
-                # 用 is None 判断而非 `or`：0 是合法 token 数，`or` 会短路到 fallback。
-                input_tokens = getattr(usage, "input_tokens", None)
-                if input_tokens is None:
-                    input_tokens = getattr(usage, "prompt_tokens", None)
-                if input_tokens is None:
-                    input_tokens = 0
-                output_tokens = getattr(usage, "output_tokens", None)
-                if output_tokens is None:
-                    output_tokens = getattr(usage, "completion_tokens", None)
-                if output_tokens is None:
-                    output_tokens = 0
+            # 不同 openai SDK 版本/网关对 usage 字段命名不一，这里都兼容（与 scoring_pipeline 同款）。
+            input_tokens, output_tokens = usage_tokens(response.usage)
 
             return ApiResult(
                 status="ok",
@@ -174,7 +155,7 @@ class EdgeModelExecutor:
         return self._client
 
     def execute(self, model_id: str, ctx: Context) -> InferenceResult:
-        result = self._ensure_client().complete(model_id, _ctx_to_messages(ctx))
+        result = self._ensure_client().complete(model_id, ctx_to_messages(ctx))
         if result.status != "ok":
             raise ModelExecutionError(
                 model_id, result.status, result.latency_ms, result.error or ""

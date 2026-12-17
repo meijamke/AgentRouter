@@ -99,3 +99,16 @@ def test_mean_std():
 def test_scan_wd_empty_seeds_raises():
     with pytest.raises(ValueError, match="seeds 不能为空"):
         probe_wd.scan_wd(_answer_table(), _records(), w_d_grid=[0.0], seeds=[])
+
+
+# ---------------------------------------------------------------- 空输入边界（T12）
+
+def test_main_empty_seeds_returns_error(capsys):
+    # --seeds 解析为空 → 提示并返回非零（不进入 seeds[0] IndexError）。
+    assert probe_wd.main(["--seeds", ""]) == 1
+    assert "种子" in capsys.readouterr().err
+
+
+def test_main_empty_w_ds_returns_error(capsys):
+    assert probe_wd.main(["--w-ds", ""]) == 1
+    assert "w_d" in capsys.readouterr().err

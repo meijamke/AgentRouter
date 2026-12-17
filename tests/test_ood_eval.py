@@ -392,6 +392,24 @@ def test_load_gsm8k_rows_missing_file(tmp_path: Path):
         ood_eval.load_gsm8k_rows(tmp_path / "missing.jsonl")
 
 
+def test_load_gsm8k_rows_blank_lines_keep_ids_contiguous(tmp_path: Path):
+    # 空行跳过后 record_id 仍按「实际记录序数」连续（code-review s4，不依赖物理行号）。
+    path = tmp_path / "gsm8k.jsonl"
+    path.write_text(
+        "\n".join(
+            [
+                json.dumps({"question": "q1", "answer": "#### 1"}),
+                "",
+                json.dumps({"question": "q2", "answer": "#### 2"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    records = ood_eval.load_gsm8k_rows(path)
+    assert [r["record_id"] for r in records] == ["gsm8k__1", "gsm8k__2"]
+
+
 def test_extra_dataset_registry_includes_gsm8k():
     path = "placeholder"
     # 注册表已含 gsm8k；未注册的 benchmark 抛错。

@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import torch
@@ -25,6 +27,8 @@ from trajectory_store import (
     TrajectoryCollector,
     TrajectoryStore,
     collect_trajectories,
+    default_redactor,
+    default_retention_days,
     trajectory_from_dict,
     trajectory_to_dict,
 )
@@ -270,3 +274,153 @@ def test_collect_summary_dataclass_fields(tmp_path: Path):
     assert summary.prefixes == 1
     assert summary.collected == 1
     assert summary.trajectories_path.endswith("t.jsonl")
+
+
+# ---------------------------------------------------------------- 坏行容错 + 部分上报（T9）
+
+def test_store_load_skips_half_written_trailing_line(tmp_path: Path):
+    # 进程写一行写到一半被 kill 留下的半写行：读入不崩，已落盘轨迹保留 → 断点续存不失效。
+    path = tmp_path / "trajectories.jsonl"
+    good = json.dumps(trajectory_to_dict(_trajectory("p1")), ensure_ascii=False)
+    path.write_text(good + "\n" + '{"query_id": "p2", "cont', encoding="utf-8")
+
+    store = TrajectoryStore(path)
+    loaded = store.load()
+    assert [t.query_id for t in loaded] == ["p1"]
+
+
+def test_store_flush_keeps_unreported_pending_on_partial_report(tmp_path: Path):
+    # reporter 部分上报（返回条数 < 待报条数）：未上报的保留待下次 flush 重试，不静默丢弃。
+    batches: list[list[str]] = []
+
+    class _PartialReporter:
+        def report(self, trajectories):
+            batches.append([t.query_id for t in trajectories])
+            # 每次只成功上报前 1 条。
+            return 1
+
+    store = TrajectoryStore(tmp_path / "t.jsonl", reporter=_PartialReporter())
+    store.append(_trajectory("p1"))
+    store.append(_trajectory("p2"))
+
+    assert store.flush() == 1
+    assert batches == [["p1", "p2"]]
+    # p1 已上报、被清掉；p2 未上报、保留。
+    assert [t.query_id for t in store._pending] == ["p2"]
+
+    # 再次 flush：p2 重试上报。
+    assert store.flush() == 1
+    assert batches == [["p1", "p2"], ["p2"]]
+    assert store._pending == []
+# ---------------------------------------------------------------- 隐私（守弱红线 6）
+
+
+def test_default_redactor_masks_sensitive_forms():
+    assert default_redactor("联系 alice@example.com，卡 4111 1111 1111 1111") == "联系 [email]，卡 [number]"
+    assert default_redactor("sk-abcdef123456") == "[secret]"
+    assert default_redactor("Authorization: Bearer xyz12345678") == "Authorization: [secret]"
+    assert default_redactor("api_key=abc123def") == "[secret]"
+    assert default_redactor("call 138-0000-1234") == "call [number]"
+
+
+def test_default_redactor_leaves_plain_text_and_is_idempotent():
+    # 普通文本/短数字（步数、延迟）不被误掩码；空串原样。
+    assert default_redactor("user: prefix p1") == "user: prefix p1"
+    assert default_redactor("step 3 of 10") == "step 3 of 10"
+    assert default_redactor("latency 42.0 ms") == "latency 42.0 ms"
+    assert default_redactor("") == ""
+    text = "alice@example.com 4111 1111 1111 1111"
+    assert default_redactor(default_redactor(text)) == default_redactor(text)
+
+
+def test_store_default_redacts_sensitive_content_on_disk(tmp_path: Path):
+    store = TrajectoryStore(tmp_path / "t.jsonl")
+    store.append(replace(_trajectory("p1"), context="mail alice@example.com"))
+    raw = (tmp_path / "t.jsonl").read_text(encoding="utf-8")
+    assert "alice@example.com" not in raw
+    assert "[email]" in raw
+
+
+def test_store_injectable_redactor_applies_to_context_output_result(tmp_path: Path):
+    store = TrajectoryStore(tmp_path / "t.jsonl", redactor=lambda s: s.replace("secret", "[MASK]"))
+    traj = replace(
+        _trajectory("p1"),
+        context="user says secret-context",
+        output="secret-answer",
+        result="secret-answer",
+    )
+    store.append(traj)
+
+    raw = (tmp_path / "t.jsonl").read_text(encoding="utf-8")
+    assert "secret" not in raw
+    loaded = store.load()
+    assert loaded[0].context == "user says [MASK]-context"
+    assert loaded[0].output == "[MASK]-answer"
+    assert loaded[0].result == "[MASK]-answer"
+
+
+def test_store_redactor_none_writes_raw(tmp_path: Path):
+    # 显式传 None：仅限已取得明确同意、轨迹不出本机的部署（文档已声明）。
+    store = TrajectoryStore(tmp_path / "t.jsonl", redactor=None)
+    store.append(_trajectory("p1", output="mail alice@example.com"))
+    assert "alice@example.com" in (tmp_path / "t.jsonl").read_text(encoding="utf-8")
+
+
+def test_store_reports_redacted_trajectories(tmp_path: Path):
+    seen: list[list[tuple[str, str]]] = []
+
+    class _R:
+        def report(self, trajectories):
+            seen.append([(t.context, t.output) for t in trajectories])
+            return len(trajectories)
+
+    store = TrajectoryStore(tmp_path / "t.jsonl", reporter=_R(), redactor=lambda s: s.replace("secret", "X"))
+    store.append(replace(_trajectory("p1"), context="secret-ctx", output="secret-out", result="secret-out"))
+    assert store.flush() == 1
+    assert seen == [[("X-ctx", "X-out")]]
+
+
+def test_store_prune_expired_removes_old_keeps_new_and_undated(tmp_path: Path):
+    store = TrajectoryStore(tmp_path / "t.jsonl", retention_days=30)
+    store.append(replace(_trajectory("old"), collected_at="2020-01-01T00:00:00+00:00"))
+    store.append(replace(_trajectory("new"), collected_at="2026-12-01T00:00:00+00:00"))
+    store.append(replace(_trajectory("undated"), collected_at=""))
+
+    removed = store.prune_expired(now=datetime(2026, 12, 17, tzinfo=timezone.utc))
+    assert removed == 1
+    assert [t.query_id for t in store.load()] == ["new", "undated"]
+
+
+def test_store_prune_expired_disabled_when_retention_zero(tmp_path: Path):
+    store = TrajectoryStore(tmp_path / "t.jsonl", retention_days=0)
+    store.append(_trajectory("old"))
+    assert store.prune_expired() == 0
+    assert [t.query_id for t in store.load()] == ["old"]
+
+
+def test_store_prune_expired_keeps_corrupt_lines(tmp_path: Path):
+    path = tmp_path / "t.jsonl"
+    store = TrajectoryStore(path, retention_days=30)
+    store.append(replace(_trajectory("old"), collected_at="2020-01-01T00:00:00+00:00"))
+    with path.open("a", encoding="utf-8") as f:
+        f.write("{not valid json}\n")
+    assert store.prune_expired(now=datetime(2026, 12, 17, tzinfo=timezone.utc)) == 1
+    assert "{not valid json}" in path.read_text(encoding="utf-8")
+
+
+def test_store_rejects_negative_retention(tmp_path: Path):
+    import pytest
+
+    with pytest.raises(ValueError):
+        TrajectoryStore(tmp_path / "t.jsonl", retention_days=-1)
+
+
+def test_default_retention_days_env_override(monkeypatch):
+    monkeypatch.delenv("AGENTROUTER_TRAJECTORY_RETENTION_DAYS", raising=False)
+    assert default_retention_days() == 30
+    monkeypatch.setenv("AGENTROUTER_TRAJECTORY_RETENTION_DAYS", "0")
+    assert default_retention_days() == 0
+    monkeypatch.setenv("AGENTROUTER_TRAJECTORY_RETENTION_DAYS", "90")
+    assert default_retention_days() == 90
+    monkeypatch.setenv("AGENTROUTER_TRAJECTORY_RETENTION_DAYS", "abc")
+    assert default_retention_days() == 30

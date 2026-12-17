@@ -219,15 +219,6 @@ class InstanceSelector:
         self._locks.clear()
         self._failed.clear()
 
-    def release(self, device_id: str) -> None:
-        """执行成功 → 释放设备锁（不标记失败）。"""
-        self._locks.pop(device_id, None)
-
-    def mark_failed(self, device_id: str) -> None:
-        """执行失败 → 释放锁并标记失败，本回合换机时排除该设备。"""
-        self._locks.pop(device_id, None)
-        self._failed.add(device_id)
-
     def release_instance(self, selection: Selection) -> None:
         """复合实例执行成功 → 释放整组设备锁（单模型选择同样适用）。"""
         for device_id in selection.device_ids:

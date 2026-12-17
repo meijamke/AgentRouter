@@ -185,3 +185,73 @@ def test_remote_channel_propagates_executor_failure():
     channel = EdgeRemoteChannel(executor=_BoomExecutor())
     with pytest.raises(ModelExecutionError):
         channel.call("device-medium", "ignored", "ctx")
+
+
+# ---------------------------------------------------------------- LocalApiClient.complete（T3）
+
+def _fake_completions(response=None, exc=None):
+    class _Completions:
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        def create(self, **kwargs):
+            self.calls.append(kwargs)
+            if exc is not None:
+                raise exc
+            return response
+
+    return _Completions()
+
+
+def _local_client_with(response=None, exc=None):
+    from types import SimpleNamespace
+
+    client = LocalApiClient(base_url="http://127.0.0.1:11434/v1", timeout=10.0, max_tokens=64)
+    completions = _fake_completions(response, exc)
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    return client, completions
+
+
+def test_local_api_client_complete_parses_usage_and_passes_max_tokens():
+    from types import SimpleNamespace
+
+    usage = SimpleNamespace(input_tokens=20, output_tokens=11)
+    message = SimpleNamespace(content="edge answer", tool_calls=[])
+    choice = SimpleNamespace(message=message, finish_reason="stop")
+    response = SimpleNamespace(choices=[choice], usage=usage)
+
+    client, completions = _local_client_with(response=response)
+    result = client.complete("qwen3:0.6b", [{"role": "user", "content": "hi"}])
+
+    assert result.status == "ok"
+    assert result.raw_output == "edge answer"
+    assert result.input_tokens == 20
+    assert result.output_tokens == 11
+    assert completions.calls[0]["model"] == "qwen3:0.6b"
+    assert completions.calls[0]["max_tokens"] == 64
+
+
+def test_local_api_client_complete_legacy_usage_fallback():
+    from types import SimpleNamespace
+
+    usage = SimpleNamespace(prompt_tokens=8, completion_tokens=3)
+    message = SimpleNamespace(content="x", tool_calls=[])
+    choice = SimpleNamespace(message=message, finish_reason="stop")
+    response = SimpleNamespace(choices=[choice], usage=usage)
+
+    client, _ = _local_client_with(response=response)
+    result = client.complete("qwen3:0.6b", [])
+    assert result.input_tokens == 8
+    assert result.output_tokens == 3
+
+
+def test_local_api_client_complete_timeout_and_error():
+    from openai import APITimeoutError
+
+    import httpx
+
+    client, _ = _local_client_with(exc=APITimeoutError(request=httpx.Request("POST", "http://127.0.0.1/v1")))
+    assert client.complete("qwen3:0.6b", []).status == "timeout"
+
+    client, _ = _local_client_with(exc=RuntimeError("model not pulled"))
+    assert client.complete("qwen3:0.6b", []).status == "error"
