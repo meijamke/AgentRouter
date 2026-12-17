@@ -25,7 +25,7 @@ from typing import Any
 import config
 from interfaces import Context, InferenceResult, ModelExecutor
 from interfaces.device_state import DeviceState, NetworkInfo
-from scoring_pipeline import ApiClient, DEFAULT_TIMEOUT_S, OpenAIApiClient
+from scoring_pipeline import ApiClient, DEFAULT_TIMEOUT_S, OpenAIApiClient, ctx_to_messages
 
 # ---------------------------------------------------------------- 静态设备表
 
@@ -130,13 +130,6 @@ class UnknownDeviceError(KeyError):
         super().__init__(f"未知设备：{device_id}")
 
 
-# ---------------------------------------------------------------- 上下文 → 消息
-
-def _ctx_to_messages(ctx: Context) -> list[dict[str, str]]:
-    """M1 上下文是已组装好的文本，包成单条 user 消息喂给 chat completion。"""
-    return [{"role": "user", "content": ctx}]
-
-
 # ---------------------------------------------------------------- ModelExecutor
 
 class CloudModelExecutor:
@@ -158,7 +151,7 @@ class CloudModelExecutor:
         return self._client
 
     def execute(self, model_id: str, ctx: Context) -> InferenceResult:
-        result = self._ensure_client().complete(model_id, _ctx_to_messages(ctx))
+        result = self._ensure_client().complete(model_id, ctx_to_messages(ctx))
         if result.status != "ok":
             raise ModelExecutionError(
                 model_id, result.status, result.latency_ms, result.error or ""

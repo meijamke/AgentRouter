@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -38,6 +37,7 @@ from openai import APITimeoutError, OpenAI
 
 import config
 from answer_table import AnswerEntry, AnswerTable, new_answer_table
+from common import default_cache_path
 from storage import iter_jsonl
 
 # 环境变量：覆盖 runs.jsonl 的默认落盘路径（仓库外，不进 git）。
@@ -51,10 +51,7 @@ DEFAULT_TIMEOUT_S = 45.0
 
 def default_runs_path() -> Path:
     """runs.jsonl 默认路径：``AGENTROUTER_RUNS_PATH`` 或 ``~/.cache/agentrouter/runs.jsonl``。"""
-    override = os.environ.get(RUNS_ENV)
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".cache" / "agentrouter" / "runs.jsonl"
+    return default_cache_path(RUNS_ENV, "runs.jsonl")
 
 
 # ---------------------------------------------------------------- 消息规范化
@@ -115,6 +112,11 @@ def normalize_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     return cleaned
 
 
+def ctx_to_messages(ctx: str) -> list[dict[str, str]]:
+    """把已组装好的上下文文本包成单条 user 消息（M1 云侧 / M3 端侧一致）。"""
+    return [{"role": "user", "content": ctx}]
+
+
 # ---------------------------------------------------------------- API 客户端
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +138,42 @@ class ApiClient(Protocol):
 
     def complete(self, model_id: str, messages: Sequence[Mapping[str, Any]]) -> ApiResult:
         """对某模型画像 id 跑一次 chat completion，返回结构化的结果。"""
+
+
+def usage_tokens(usage: Any) -> tuple[int, int]:
+    """不同 openai SDK 版本/网关对 usage 字段命名不一，这里都兼容：
+    经典名 prompt_tokens/completion_tokens，新名 input_tokens/output_tokens。"""
+    if not usage:
+        return 0, 0
+    input_tokens = (
+        getattr(usage, "input_tokens", None)
+        or getattr(usage, "prompt_tokens", None)
+        or 0
+    )
+    output_tokens = (
+        getattr(usage, "output_tokens", None)
+        or getattr(usage, "completion_tokens", None)
+        or 0
+    )
+    return input_tokens, output_tokens
+
+
+def extract_tool_calls(message: Any) -> tuple[dict[str, Any], ...]:
+    """从 chat completion message 提取结构化 tool_calls（无 tool_calls 时为空元组）。"""
+    tool_calls: list[dict[str, Any]] = []
+    for tc in message.tool_calls or []:
+        fn = getattr(tc, "function", None)
+        tool_calls.append(
+            {
+                "id": getattr(tc, "id", ""),
+                "type": getattr(tc, "type", "function"),
+                "function": {
+                    "name": getattr(fn, "name", "") if fn else "",
+                    "arguments": getattr(fn, "arguments", "") if fn else "",
+                },
+            }
+        )
+    return tuple(tool_calls)
 
 
 class OpenAIApiClient:
@@ -187,36 +225,8 @@ class OpenAIApiClient:
             choice = response.choices[0]
             message = choice.message
 
-            tool_calls: list[dict[str, Any]] = []
-            for tc in message.tool_calls or []:
-                fn = getattr(tc, "function", None)
-                tool_calls.append(
-                    {
-                        "id": getattr(tc, "id", ""),
-                        "type": getattr(tc, "type", "function"),
-                        "function": {
-                            "name": getattr(fn, "name", "") if fn else "",
-                            "arguments": getattr(fn, "arguments", "") if fn else "",
-                        },
-                    }
-                )
-
-            # 不同 openai SDK 版本/网关对 usage 字段命名不一：
-            # 经典名 prompt_tokens/completion_tokens，新名 input_tokens/output_tokens，这里都兼容。
-            usage = response.usage
-            input_tokens = 0
-            output_tokens = 0
-            if usage:
-                input_tokens = (
-                    getattr(usage, "input_tokens", None)
-                    or getattr(usage, "prompt_tokens", None)
-                    or 0
-                )
-                output_tokens = (
-                    getattr(usage, "output_tokens", None)
-                    or getattr(usage, "completion_tokens", None)
-                    or 0
-                )
+            tool_calls = extract_tool_calls(message)
+            input_tokens, output_tokens = usage_tokens(response.usage)
 
             return ApiResult(
                 status="ok",
@@ -224,7 +234,7 @@ class OpenAIApiClient:
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 latency_ms=latency,
-                tool_calls=tuple(tool_calls),
+                tool_calls=tool_calls,
                 finish_reason=choice.finish_reason,
             )
         except APITimeoutError as exc:  # 超时即失败（45s）

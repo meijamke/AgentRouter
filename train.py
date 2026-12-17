@@ -53,6 +53,13 @@ torch.set_num_threads(1)
 W_Q = 1.0  # 质量权重（correct ∈ {0,1}）
 W_D = 1.0  # 时延惩罚权重（组内 min-max 归一化后 ∈ [0,1]）
 
+# 训练超参默认值（code-review S3）：各 CLI（train / trajectory_store / trajectory_retrain /
+# device_trajectory / probe_wd）共用同一口径，避免 200 / 0.05 / 0 散落硬编码。
+DEFAULT_EPOCHS = 200
+DEFAULT_LR = 0.05
+DEFAULT_SEED = 0
+DEFAULT_TRAIN_FRAC = 0.8
+
 STRONG_ID = config.MODEL_TIERS["strong"].id
 
 # NDCG 增益：gain = 2^V（V ∈ [-w_d, w_q]，指数映射到正值且保序，标准分级相关性做法）。
@@ -230,9 +237,9 @@ def _query_tensors(query: Query) -> tuple[torch.Tensor, torch.Tensor]:
 def train_score_net(
     queries: Sequence[Query],
     *,
-    epochs: int = 200,
-    lr: float = 0.05,
-    seed: int = 0,
+    epochs: int = DEFAULT_EPOCHS,
+    lr: float = DEFAULT_LR,
+    seed: int = DEFAULT_SEED,
     init_state: Mapping[str, torch.Tensor] | None = None,
 ) -> ScoreNet:
     """用 ListNet 监督排序训 score 网络（CPU 即可，秒级）。
@@ -319,9 +326,9 @@ def train_lambda_conditioned_score_net(
     skill_profile: Mapping[str, Mapping[str, float]],
     *,
     lambdas: Sequence[float] = LAMBDA_CONDITIONED_VALUES,
-    epochs: int = 200,
-    lr: float = 0.05,
-    seed: int = 0,
+    epochs: int = DEFAULT_EPOCHS,
+    lr: float = DEFAULT_LR,
+    seed: int = DEFAULT_SEED,
 ) -> ScoreNet:
     """训一个 λ 条件化的 score 网络（复用 :func:`build_queries` / :func:`train_score_net`）。
 
@@ -395,7 +402,7 @@ def measure_forward_ms(model: ScoreNet, n: int = 1000) -> float:
     return elapsed
 
 
-def split_prefixes(prefix_ids: Sequence[str], seed: int, train_frac: float = 0.8) -> tuple[set[str], set[str]]:
+def split_prefixes(prefix_ids: Sequence[str], seed: int, train_frac: float = DEFAULT_TRAIN_FRAC) -> tuple[set[str], set[str]]:
     """按 prefix（query）分组划分 train/test（held-out，不按模型行泄漏）。"""
     rng = random.Random(seed)
     ids = sorted(set(prefix_ids))
@@ -432,9 +439,9 @@ def evaluate_seed(
     records: Mapping[str, dict],
     *,
     seed: int,
-    train_frac: float = 0.8,
-    epochs: int = 200,
-    lr: float = 0.05,
+    train_frac: float = DEFAULT_TRAIN_FRAC,
+    epochs: int = DEFAULT_EPOCHS,
+    lr: float = DEFAULT_LR,
     w_q: float = W_Q,
     w_d: float = W_D,
 ) -> SeedResult:
@@ -494,9 +501,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description="排序网络训练 + 验收（ListNet 监督排序，全离线，不碰真实 API）。",
     )
     parser.add_argument("--seeds", default="0,1,2,3,4", help="逗号分隔的随机种子（多种子 + 标准差）。")
-    parser.add_argument("--epochs", type=int, default=200, help="训练轮数。")
-    parser.add_argument("--lr", type=float, default=0.05, help="Adam 学习率。")
-    parser.add_argument("--train-frac", type=float, default=0.8, help="held-out 训练占比。")
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS, help="训练轮数。")
+    parser.add_argument("--lr", type=float, default=DEFAULT_LR, help="Adam 学习率。")
+    parser.add_argument("--train-frac", type=float, default=DEFAULT_TRAIN_FRAC, help="held-out 训练占比。")
     parser.add_argument("--w-q", type=float, default=W_Q, help="质量权重 w_q。")
     parser.add_argument("--w-d", type=float, default=W_D, help="时延权重 w_d。")
     parser.add_argument("--runs-path", default=None, help="runs.jsonl 路径（默认走 scoring_pipeline）。")

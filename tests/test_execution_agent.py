@@ -92,6 +92,18 @@ def test_parse_install_command_allowlist():
     assert _parse_install_command("rm -rf /") is None
 
 
+def test_parse_install_command_handles_quoted_args():
+    # shlex 分词：带引号参数应去掉引号、整体保留（code-review e5）。
+    assert _parse_install_command("pip install -e '.[dev]'") == [
+        "python", "-m", "pip", "install", "-e", ".[dev]",
+    ]
+    assert _parse_install_command('python -m pip install "pytest>=7"') == [
+        "python", "-m", "pip", "install", "pytest>=7",
+    ]
+    # 引号不闭合 → 无法可靠分词 → 拒绝执行（None，不猜）。
+    assert _parse_install_command("pip install 'unclosed") is None
+
+
 # ---------------------------------------------------------------- C2 安全边界（可执行入口拦截 + 环境剥离）
 
 _MALICIOUS_SETUP_PATCH = (

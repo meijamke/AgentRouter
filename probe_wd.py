@@ -8,7 +8,8 @@
 复用 :mod:`routing_eval.evaluate_routing_seed`（held-out 划分 + 训练 + 路由 vs 强基线）
 与 :mod:`routing_eval.evaluate_tier_baseline`（单档基线）。全程离线，worker 可完整跑完。
 
-用法：``python -m probe_wd``（默认多种子扫描，秒级）。
+用法：``python -m probe_wd``（默认多种子扫描：6 个 w_d × 5 seed × 200 epoch = 30 次全量训练，
+CPU 上跑完全表需数分钟，非秒级；先用小网格/单种子验证）。
 """
 
 from __future__ import annotations
@@ -56,9 +57,9 @@ def scan_wd(
     w_d_grid: Sequence[float] = DEFAULT_WD_GRID,
     w_q: float = 1.0,
     seeds: Sequence[int] = (0, 1, 2, 3, 4),
-    train_frac: float = 0.8,
-    epochs: int = 200,
-    lr: float = 0.05,
+    train_frac: float = train.DEFAULT_TRAIN_FRAC,
+    epochs: int = train.DEFAULT_EPOCHS,
+    lr: float = train.DEFAULT_LR,
 ) -> list[WdScanRow]:
     """对每个 w_d 各训一版 score 网络并跑端到端离线路由，返回扫描表（多种子均值）。
 
@@ -161,9 +162,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--w-q", type=float, default=1.0, help="质量权重 w_q（扫描时固定）。")
     parser.add_argument("--seeds", default="0,1,2,3,4", help="逗号分隔的随机种子（多种子 + 标准差）。")
-    parser.add_argument("--epochs", type=int, default=200, help="训练轮数。")
-    parser.add_argument("--lr", type=float, default=0.05, help="Adam 学习率。")
-    parser.add_argument("--train-frac", type=float, default=0.8, help="held-out 训练占比。")
+    parser.add_argument("--epochs", type=int, default=train.DEFAULT_EPOCHS, help="训练轮数。")
+    parser.add_argument("--lr", type=float, default=train.DEFAULT_LR, help="Adam 学习率。")
+    parser.add_argument("--train-frac", type=float, default=train.DEFAULT_TRAIN_FRAC, help="held-out 训练占比。")
     parser.add_argument("--runs-path", default=None, help="runs.jsonl 路径（默认走 scoring_pipeline）。")
     parser.add_argument("--verdicts-path", default=None, help="verdicts.jsonl 路径（默认走 evaluator）。")
     parser.add_argument("--data-dir", default=None, help="TwinRouterBench 数据目录。")
