@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
@@ -173,10 +174,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
-    answer_table = train.load_answer_table(args.runs_path, args.verdicts_path)
-    records = train.load_records(data_dir=args.data_dir)
     w_ds = [float(x) for x in args.w_ds.split(",") if x.strip() != ""]
     seeds = [int(s) for s in args.seeds.split(",") if s.strip() != ""]
+    if not w_ds or not seeds:
+        print("w_d 网格或种子解析为空：至少给一个 w_d 与一个种子。", file=sys.stderr)
+        return 1
+
+    answer_table = train.load_answer_table(args.runs_path, args.verdicts_path)
+    records = train.load_records(data_dir=args.data_dir)
 
     print(f"answer_table 前缀数 : {len(answer_table)}")
     print(f"w_d 网格            : {w_ds}")

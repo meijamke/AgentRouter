@@ -351,3 +351,21 @@ def test_latency_devices_env_override(monkeypatch):
     devices = latency_devices()
     assert devices["strong"].base_url == "http://localhost:8081/v1"  # rstrip("/")
     assert devices["weak"].model_id == "qwen3:0.6b"
+
+
+# ---------------------------------------------------------------- 边界（T8）
+
+def test_summarize_rtt_empty_samples_raises():
+    # 空 RTT 样本无法汇总 → 明确 ValueError，不静默产出无意义统计。
+    with pytest.raises(ValueError):
+        summarize_rtt([])
+
+
+def test_render_config_snippet_tolerates_missing_keys():
+    # 回填 payload 缺 key（如手改/旧版文件）时用 nan 占位，不 KeyError。
+    payload = {"tps": {"profile:weak": {"output_tps": 15.0}}, "rtt": {"a-b": {"sliding_mean_ms": 1.0}}}
+    snippet = render_config_snippet(payload)
+    assert "profile:weak" in snippet
+    assert "input_tps=nan" in snippet
+    assert "output_tps=15.0" in snippet
+    assert "median=nanms" in snippet  # rtt 缺 median 用 nan 占位
