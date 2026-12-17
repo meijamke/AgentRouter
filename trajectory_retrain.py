@@ -75,7 +75,8 @@ def steps_to_records(steps: Sequence[DeviceTrajectoryStep]) -> dict[str, dict]:
 
     record 携带 ``context_encoder.encode`` 与 ``train.build_step_index`` 需要的字段：
     ``id`` / ``instance_id`` / ``step_index`` / ``total_steps`` / ``benchmark`` /
-    ``messages``（把真实执行的 ``context`` 文本包成单条 user 消息）。
+    ``messages``。优先原样保留 step 的原始多轮 messages（与训练分布对齐，m13）；
+    仅当轨迹无 messages（旧格式/合成 step）时回退成把 ``context`` 包成单条 user 消息。
     """
     records: dict[str, dict] = {}
     for step in steps:
@@ -87,7 +88,11 @@ def steps_to_records(steps: Sequence[DeviceTrajectoryStep]) -> dict[str, dict]:
             "step_index": step.step_index,
             "total_steps": step.total_steps,
             "benchmark": step.benchmark,
-            "messages": [{"role": "user", "content": step.context}],
+            "messages": (
+                list(step.messages)
+                if step.messages
+                else [{"role": "user", "content": step.context}]
+            ),
         }
     return records
 

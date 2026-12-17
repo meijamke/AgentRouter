@@ -289,7 +289,9 @@ def test_run_online_update_cold_start_deploys(tmp_path: Path):
     assert outcome.deployed is True
     assert outcome.version == 1
     assert outcome.test_queries > 0
-    assert outcome.new_ndcg >= outcome.old_ndcg - 1e-9
+    # 冷启动无当前部署权重：old_ndcg 记 None（诚实），不再拿随机网络冒充旧基线（m10）。
+    assert outcome.old_ndcg is None
+    assert outcome.new_ndcg is not None
     assert (tmp_path / "versions" / "v0001.pt").is_file()
 
 

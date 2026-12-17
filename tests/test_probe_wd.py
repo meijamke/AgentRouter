@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 import probe_wd
 from answer_table import AnswerEntry
 from routing_eval import WEAK_ID, MEDIUM_ID, STRONG_ID
@@ -89,8 +91,14 @@ def test_full_set_tier_baselines_counts_all_prefixes():
 def test_mean_std():
     mean, std = probe_wd._mean_std([2.0, 4.0])
     assert mean == 3.0
-    assert abs(std - 1.0) < 1e-9
+    assert abs(std - math.sqrt(2.0)) < 1e-9  # 样本标准差 ÷(n−1)，非总体 ÷n（m4）
     assert math.isnan(probe_wd._mean_std([])[0])
+    assert probe_wd._mean_std([5.0]) == (5.0, 0.0)  # 单样本无离散度
+
+
+def test_scan_wd_empty_seeds_raises():
+    with pytest.raises(ValueError, match="seeds 不能为空"):
+        probe_wd.scan_wd(_answer_table(), _records(), w_d_grid=[0.0], seeds=[])
 
 
 # ---------------------------------------------------------------- 空输入边界（T12）

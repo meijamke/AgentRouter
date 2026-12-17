@@ -141,6 +141,11 @@ def compute_group_values(
     :mod:`online_update`）；``lam`` 是 λ 延迟惩罚系数（§2.4，默认 1），放大/缩小
     时延项惩罚而不重训。
     """
+    if not corrects:
+        return {}  # 空组无候选：防御空序列 min() 崩（调用方通常已按 correct 非 None 过滤）
+    missing = set(corrects) - set(delays)
+    if missing:
+        raise ValueError(f"delays 缺键（corrects/delays 必须同键）：{sorted(missing)}")
     lo = min(delays.values())
     hi = max(delays.values())
 
@@ -367,11 +372,32 @@ def speed_only_order(query: Query) -> list[str]:
     return sorted(query.model_ids, key=lambda m: query.delays[m])
 
 
+def mean_std(values: Sequence[float]) -> tuple[float, float]:
+    """均值 + **样本**标准差（÷(n−1)，非总体 ÷n）。
+
+    空序列返回 ``(NaN, NaN)``；单样本无离散度，std 记 0。供多 seed 指标汇报
+    （routing_eval / probe_wd 等）统一口径，避免用总体方差系统性低估离散度。
+    """
+    if not values:
+        return float("nan"), float("nan")
+    mean = sum(values) / len(values)
+    if len(values) < 2:
+        return mean, 0.0
+    var = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
+    return mean, math.sqrt(var)
+
+
 def ndcg(order: Sequence[str], values: Mapping[str, float], k: int | None = None) -> float:
-    """NDCG@k vs V 排序（gain = 2^V，正值保序）。"""
+    """NDCG@k vs V 排序（gain = 2^V，正值保序）。
+
+    ``idcg == 0``（即 ``values`` 为空、无理想排序）时 NDCG 语义无定义，返回 ``NaN``，
+    调用方（多前缀均值/汇总）应显式跳过，而不是当「完美分 1.0」。
+    """
     ids = list(order)
     if k is not None:
         ids = ids[:k]
+    if not ids or not values:
+        return float("nan")
 
     def _dcg(seq: Sequence[str]) -> float:
         return sum(_GAIN_BASE ** values[m] / math.log2(i + 2) for i, m in enumerate(seq))
@@ -379,7 +405,7 @@ def ndcg(order: Sequence[str], values: Mapping[str, float], k: int | None = None
     ideal = sorted(values, key=lambda m: -values[m])
     dcg = _dcg(ids)
     idcg = _dcg(ideal if k is None else ideal[:k])
-    return dcg / idcg if idcg > 0 else 1.0
+    return dcg / idcg if idcg > 0 else float("nan")
 
 
 def strong_first_rate(orders: Sequence[Sequence[str]]) -> float:

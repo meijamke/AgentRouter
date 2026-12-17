@@ -135,6 +135,7 @@ class DeviceTrajectoryStep:
     selected_device_id: str | None
     is_cloud: bool
     output: str | None
+    messages: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     observations: Mapping[str, StepObservation] = field(default_factory=dict)
     total_steps: int | None = None
     collected_at: str = ""
@@ -157,6 +158,7 @@ def step_to_dict(step: DeviceTrajectoryStep) -> dict[str, Any]:
         "selected_device_id": step.selected_device_id,
         "is_cloud": step.is_cloud,
         "output": step.output,
+        "messages": list(step.messages),
         "observations": {
             m: observation_to_dict(o) for m, o in step.observations.items()
         },
@@ -189,6 +191,7 @@ def step_from_dict(data: Mapping[str, Any]) -> DeviceTrajectoryStep:
         selected_device_id=data.get("selected_device_id"),
         is_cloud=bool(data.get("is_cloud", False)),
         output=data.get("output"),
+        messages=tuple(data.get("messages") or []),
         observations={
             str(k): observation_from_dict(v) for k, v in observations.items()
         },
@@ -342,7 +345,13 @@ class DeviceTrajectoryCollector:
             return StepObservation(success=None, end_to_end_latency_ms=0.0)
         return self._observe(record, ctx, output, latency_ms)
 
-    def collect_step(self, record: Mapping[str, Any], prev_correct: bool | None = None) -> DeviceTrajectoryStep:
+    def collect_step(
+        self,
+        record: Mapping[str, Any],
+        prev_correct: bool | None = None,
+        *,
+        instance_id: str | None = None,
+    ) -> DeviceTrajectoryStep:
         """对一步真实设备路由跑「打分 → 选模型 → 执行」，落一条轨迹 step。
 
         执行走注入的 channel/executor（真实端侧）；若本地候选耗尽，:class:`agent.Agent`
@@ -352,6 +361,9 @@ class DeviceTrajectoryCollector:
         ``selected_model_id / selected_device_id / is_cloud`` 用 :meth:`Agent.run`
         返回的**实际执行** Selection 回填（换机/上云兜底后），不预选记录，避免
         把「实际执行的模型/设备」错记成首次候选（C1）。
+
+        ``instance_id`` 由批量采集（:func:`collect_device_trajectories`）传入、与分组/去重
+        口径一致；直接单条调用时回退到 :func:`_instance_id_of` 的默认占位。
         """
         ranked, scores = routing_eval.score_models(
             self._model, record, self._skill_profile, prev_correct=prev_correct, model_ids=self._model_ids
@@ -377,7 +389,7 @@ class DeviceTrajectoryCollector:
         total_steps_i = _int_or_none(record.get("total_steps"))
 
         step = DeviceTrajectoryStep(
-            instance_id=_instance_id_of(record),
+            instance_id=instance_id if instance_id is not None else _instance_id_of(record),
             step_index=_step_index(record),
             benchmark=str(record.get("benchmark") or ""),
             context=ctx,
@@ -387,6 +399,7 @@ class DeviceTrajectoryCollector:
             selected_device_id=executed_device,
             is_cloud=selection.is_cloud,
             output=output,
+            messages=tuple(record.get("messages") or []),
             observations=observations,
             total_steps=total_steps_i,
             collected_at=utc_now_iso(),
@@ -415,7 +428,12 @@ def _step_index(record: Mapping[str, Any]) -> int:
 
 
 def _instance_id_of(record: Mapping[str, Any], fallback: str = "?") -> str:
-    """多步实例 id：``instance_id`` 优先，回退 ``id`` / ``prefix_id`` / ``fallback``。"""
+    """多步实例 id：``instance_id`` 优先，回退 ``id`` / ``prefix_id`` / ``fallback``。
+
+    ``fallback`` 只用于**单条**记录无任何 id 的场景（调用方自行给稳定占位）；多步批量
+    采集统一由 :func:`_ordered_steps` 用 ``__single_{i}`` 占位并**复用**同一个 id 到
+    去重与落盘，不再各自用 ``'?'`` 造成「分组用 A、去重用 B」的口径错位（m18）。
+    """
     return str(record.get("instance_id") or record.get("id") or record.get("prefix_id") or fallback)
 
 
@@ -454,11 +472,11 @@ def collect_device_trajectories(
     skipped = 0
     prev_by_instance: dict[str, bool | None] = {}
     for iid, record in ordered:
-        pid = step_prefix_id(_instance_id_of(record), _step_index(record))
+        pid = step_prefix_id(iid, _step_index(record))
         if resume and pid in done:
             skipped += 1
             continue
-        step = collector.collect_step(record, prev_correct=prev_by_instance.get(iid))
+        step = collector.collect_step(record, prev_correct=prev_by_instance.get(iid), instance_id=iid)
         collected += 1
         done.add(pid)
         obs = step.observations.get(step.selected_model_id) if step.selected_model_id is not None else None
@@ -534,17 +552,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     import torch
     from real_env import EDGE_DEVICE_PROFILES, build_edge_mesh, wire_edge_agent
 
-    # 路由模型：优先 --state；缺失则从 M1 数据训练（与 trajectory_store 同款离线准备）。
+    # 路由模型 + 画像特征：--state 只跳过训练，仍从 M1 数据重建 skill_profile——画像特征
+    # 必须与训练分布对齐，空 skill_profile 会让预训练 state 用空画像特征前向、路由退化
+    # （m12）。records 同时供 build_skill_profile 与后续多步采集。
+    answer_table = train.load_answer_table(args.runs_path, args.verdicts_path)
+    records = train.load_records(data_dir=args.data_dir)
+    benchmark_of = {p: records[p].get("benchmark", "") for p in records}
+    skill_profile = skill_eval.build_skill_profile(answer_table, benchmark_of)
+
     if args.state:
         model = ScoreNet()
         model.load_state_dict(torch.load(args.state, map_location="cpu"))
-        skill_profile: dict[str, dict[str, float]] = {}
-        records: dict[str, dict] = {}
     else:
-        answer_table = train.load_answer_table(args.runs_path, args.verdicts_path)
-        records = train.load_records(data_dir=args.data_dir)
-        benchmark_of = {p: records[p].get("benchmark", "") for p in records}
-        skill_profile = skill_eval.build_skill_profile(answer_table, benchmark_of)
         queries = train.build_queries(answer_table, records, skill_profile)
         if not queries:
             print("没有含 correct 的 prefix，无法训练路由 score 网络；请先跑 M1 ④a④b 产出 runs/verdicts。")
@@ -567,7 +586,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # records 来源：真实会话 JSONL 优先，否则 TwinRouterBench 多步 records。
     if args.records_path:
         records = {
-            step_prefix_id(r.get("instance_id") or r.get("id") or "?", _step_index(r)): r
+            step_prefix_id(_instance_id_of(r), _step_index(r)): r
             for r in (json.loads(l) for l in Path(args.records_path).read_text(encoding="utf-8").splitlines() if l.strip())
         }
 

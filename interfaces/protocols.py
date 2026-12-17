@@ -23,6 +23,17 @@ Context = str
 InferenceResult = tuple[str, float]
 
 
+class CallFailure(RuntimeError):
+    """``RemoteChannel.call`` / ``ModelExecutor.execute`` 的已知执行失败类别。
+
+    实现层（``device_env`` / ``mesh_env`` / ``edge_env`` …）把「对端执行失败 / 超时 / 网络 /
+    鉴权」等**瞬态调用失败**归一为 :class:`CallFailure` 或其子类；:class:`agent.Agent`
+    只捕获 :class:`CallFailure` 与 Python 内建 ``ConnectionError`` / ``TimeoutError`` 作
+    换机/上云兜底。编程缺陷（``ValueError`` / ``TypeError`` 等）**不是**调用失败，应原样
+    上抛，避免被吞成死循环换机。
+    """
+
+
 class DeviceRegistry(Protocol):
     """查设备状态（在线/资源/部署模型/busy）。实例选择层调用。
 

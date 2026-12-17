@@ -124,6 +124,19 @@ def test_normalize_record_validation_errors():
         ood_eval.normalize_record(_record_row(candidate_outcomes={"strong": "x"}))
 
 
+def test_normalize_record_latency_validation():
+    # 非数值/负值/NaN 时延：带 record_id + 字段名报错，不静默接受（m6）。
+    with pytest.raises(ValueError, match="routed_latency_ms"):
+        ood_eval.normalize_record(_record_row(routed_latency_ms="abc"))
+    with pytest.raises(ValueError, match="routed_latency_ms"):
+        ood_eval.normalize_record(_record_row(routed_latency_ms=-5.0))
+    with pytest.raises(ValueError, match="strong_latency_ms"):
+        ood_eval.normalize_record(_record_row(strong_latency_ms=float("nan")))
+    # 正常值仍可读。
+    rec = ood_eval.normalize_record(_record_row(routed_latency_ms=1150.0))
+    assert rec.routed_latency_ms == 1150.0
+
+
 def test_load_run_records_reads_jsonl(tmp_path: Path):
     path = tmp_path / "runs.jsonl"
     path.write_text(
@@ -341,6 +354,12 @@ def test_extract_number():
     assert ood_eval.extract_number("-3 days") == -3
     assert ood_eval.extract_number("no digits here") is None
     assert ood_eval.extract_number("") is None
+
+
+def test_extract_number_tightens_comma_grouping():
+    # 「1,2,3」不是合法千分位分组，不再去逗号拼成 123（m7），取最后一个独立数字。
+    assert ood_eval.extract_number("1,2,3") == 3
+    assert ood_eval.extract_number("1,234,567") == 1234567  # 合法千分位仍兼容
 
 
 def test_judge_gsm8k_answer():

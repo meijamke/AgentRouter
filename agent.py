@@ -36,7 +36,9 @@
   任一调用失败整组标记失败回退。聚合只针对纯文本回答，工具调用仍回主 agent 执行。
 - **折扣 d = 本端实测速度 ÷ 标准速度**：M1 设备是同一批云模型，d 由注入的默认值提供
   （默认 1.0），真机才实采；
-- **超时即失败**：channel/executor 抛任意异常视为「调用失败」→ 换机；本地耗尽 → 上云。
+- **超时即失败**：channel/executor 抛**已知调用失败**（``CallFailure`` /
+  ``ConnectionError`` / ``TimeoutError``）视为「调用失败」→ 换机；本地耗尽 → 上云。
+  编程缺陷（ValueError/TypeError 等）原样上抛，不吞成死循环换机。
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
 from interfaces import (
+    CallFailure,
     Context,
     DeviceRegistry,
     DeviceState,
@@ -386,9 +389,10 @@ class Agent:
         并行调 k 个 proposer 设备出新回答 → aggregator 用 Aggregate-and-Synthesize
         提示词综合成 1 份（工单 M3.5-③）。
 
-        换机：``channel.call`` 抛任意异常（M1 模拟器里 ``ModelExecutionError`` 表示
-        status != ok，或网络/鉴权异常）→ 整组/单台标记失败 → 回选择层要下一个候选；
-        本地候选耗尽（含全部失败）→ 上云，直接 ``ModelExecutor`` 用 router 首选画像。
+        换机：``channel.call`` 抛已知调用失败（``CallFailure`` 表示 status != ok 或
+        网络/鉴权失败，``ConnectionError``/``TimeoutError`` 表示链路/超时）→ 整组/单台
+        标记失败 → 回选择层要下一个候选；本地候选耗尽（含全部失败）→ 上云，直接
+        ``ModelExecutor`` 用 router 首选画像。
 
         返回 ``(selection, (output, latency_ms))``：``selection`` 是**实际执行**的最终
         选择（换机/上云兜底后），``output`` / ``latency_ms`` 是该选择的推理结果。
@@ -408,8 +412,10 @@ class Agent:
                     device_id = selection.device_id
                     assert model_id is not None and device_id is not None  # is_cloud=False 保证
                     result = self._channel.call(device_id, model_id, ctx)
-            except Exception:
-                # 调用失败 → 整组（复合）/单台（单模型）标记失败，回下一个候选。
+            except (CallFailure, ConnectionError, TimeoutError):
+                # 已知调用失败（超时/网络/鉴权/对端执行失败）→ 整组（复合）/单台（单模型）
+                # 标记失败，回下一个候选。编程缺陷（ValueError/TypeError 等）不在此列，
+                # 原样上抛，避免被吞成死循环换机。
                 self._selector.mark_instance_failed(selection)
                 selection = self._selector.select(ranked_model_ids, ctx)
                 continue

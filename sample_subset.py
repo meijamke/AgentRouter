@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import random
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -36,9 +37,20 @@ def sample(counts: dict[str, int] | None = None, seed: int = 42) -> list[dict]:
     for r in recs:
         by_wl.setdefault(r.get("benchmark", "?"), []).append(r)
     picked: list[dict] = []
+    shortfalls: dict[str, tuple[int, int]] = {}
     for wl, n in counts.items():
         pool = by_wl.get(wl, [])
-        picked.extend(rng.sample(pool, min(n, len(pool))))
+        got = min(n, len(pool))
+        picked.extend(rng.sample(pool, got))
+        if got < n:
+            shortfalls[wl] = (n, got)
+    if shortfalls:
+        detail = "，".join(f"{wl} 要 {n} 实采 {got}" for wl, (n, got) in shortfalls.items())
+        print(
+            f"[sample_subset] 警告：以下 workload 记录不足、抽不满目标配额（{detail}），"
+            f"实际抽取 {len(picked)} 条（宣称 100 实为 {len(picked)}）。",
+            file=sys.stderr,
+        )
     return picked
 
 

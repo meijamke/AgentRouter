@@ -255,6 +255,42 @@ def test_rtt_measurer_raises_on_undiscovered_peer():
         measurer.ping_once("ghost")
 
 
+def test_rtt_measurer_converts_recv_timeout_to_link_lost():
+    # 真硬件 pong 丢失/断连时 recv 超时：ping_once 应抛 LinkLostError（交由上层重试），
+    # 而不是无限阻塞（m15）。
+    from mesh_env import (
+        InMemorySparkLinkRadio,
+        LinkLostError,
+        MeshAuthenticator,
+        MeshDeviceRegistry,
+    )
+    from real_latency import RttMeasurer
+
+    medium = SparkLinkMedium()
+    build_rtt_responder("synco", medium)
+    base = InMemorySparkLinkRadio("jiuwen", medium)
+
+    class _TimeoutRadio:
+        """除 recv 外全部委托给真实 mock 星闪；recv 模拟真硬件超时。"""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def recv(self, link, timeout_ms=None):
+            raise TimeoutError("pong lost")
+
+    measurer = RttMeasurer(
+        _TimeoutRadio(base), MeshAuthenticator(base), MeshDeviceRegistry(base), "jiuwen"
+    )
+    measurer.discover()
+
+    with pytest.raises(LinkLostError):
+        measurer.ping_once("synco")
+
+
 def test_decode_pong_rejects_mismatched_nonce():
     from real_latency import _decode_pong, _encode_ping, _encode_pong
 

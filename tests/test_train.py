@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 import train
@@ -80,6 +81,17 @@ def test_compute_group_values_lambda_scales_delay_penalty():
     assert v2[WEAK] == 1.0
 
 
+def test_compute_group_values_empty_corrects_returns_empty():
+    # 空组防御：不崩 min()（m9）。
+    assert compute_group_values({}, {}) == {}
+
+
+def test_compute_group_values_missing_delay_key_raises():
+    # corrects/delays 必须同键（m9）。
+    with pytest.raises(ValueError, match="delays 缺键"):
+        compute_group_values({WEAK: True, MED: False}, {WEAK: 10.0})
+
+
 # ---------------------------------------------------------------- ranking loss
 
 
@@ -110,6 +122,12 @@ def test_ndcg_k_top_one():
     assert ndcg([MED, WEAK, STR], values, k=1) == 1.0
     # gain=2^V：V=0 也有增益 1，故非最优首位 NDCG@1 = 2^0 / 2^1 = 0.5（不是 0）。
     assert ndcg([WEAK, MED, STR], values, k=1) == 0.5
+
+
+def test_ndcg_empty_values_returns_nan():
+    # idcg==0（无候选/无 V）时语义无定义，返回 NaN 而非「完美分 1.0」（m11）。
+    assert math.isnan(ndcg([WEAK], {}))
+    assert math.isnan(ndcg([], {WEAK: 1.0}))
 
 
 def test_strong_first_rate():

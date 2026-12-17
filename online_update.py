@@ -375,15 +375,23 @@ def run_online_update(
         )
 
     torch.manual_seed(seed)
-    old_model = ScoreNet()
-    if init_state is not None:
-        old_model.load_state_dict(init_state)
-
     new_model = train.train_score_net(
         train_queries, epochs=epochs, lr=lr, seed=seed, init_state=init_state
     )
-    old_ndcg = mean_ndcg(old_model, test_queries)
     new_ndcg = mean_ndcg(new_model, test_queries)
+
+    if init_state is None:
+        # 冷启动：无当前部署权重，「vs 当前部署」的对照对象不存在；防退化门无意义。
+        # 直接下发首版，old_ndcg 记 None（诚实表示无基线），而不是拿随机网络冒充旧权重
+        # 做「精调 vs 随机」的假对照。
+        version = store.deploy(new_model.state_dict()) if store is not None else None
+        return UpdateOutcome(
+            version, True, len(train_queries), len(test_queries), None, new_ndcg, ""
+        )
+
+    old_model = ScoreNet()
+    old_model.load_state_dict(init_state)
+    old_ndcg = mean_ndcg(old_model, test_queries)
 
     if not passes_gate(old_ndcg, new_ndcg):
         return UpdateOutcome(

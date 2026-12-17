@@ -184,7 +184,17 @@ def normalize_record(row: Mapping[str, Any]) -> OodRunRecord:
         value = row.get(key)
         if value is None:
             return None
-        return float(value)
+        try:
+            latency = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{record_id}: 字段 {key!r} 必须是非负数值，得到 {value!r}"
+            ) from exc
+        if not math.isfinite(latency) or latency < 0:
+            raise ValueError(
+                f"{record_id}: 字段 {key!r} 必须是非负数值，得到 {value!r}（NaN/Inf/负值非法）"
+            )
+        return latency
 
     return OodRunRecord(
         record_id=record_id,
@@ -521,11 +531,17 @@ def load_extra_dataset(benchmark: str, path: Path | str) -> list[dict[str, Any]]
 # LLM judge 的 OOD 判分（math 是 TwinRouterBench 5 类 skill 之外的分布）。
 GSM8K_BENCHMARK = "gsm8k"
 
-_NUMBER_RE = re.compile(r"-?(?:\d[\d,]*)(?:\.\d+)?")
+# 千分位逗号只用「1,234 / 1,123,456」这种每 3 位一组的合法分组匹配（`\d{1,3}(,\d{3})+`），
+# 避免 `\d[\d,]*` 把「1,2,3」这类非千分位串去逗号拼成 123 的错误口径。
+_NUMBER_RE = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
 def extract_number(text: str) -> float | None:
-    """提取文本里**最后一个**数值（容忍千分位逗号/货币符号/百分号），无数字返回 None。"""
+    """提取文本里**最后一个**数值（容忍合法千分位逗号 / ``$`` 货币符号），无数字返回 ``None``。
+
+    注：不处理百分号 ``%``——GSM8K 参考答案是裸数值（``#### 16``），不是百分比；如后续数据集
+    出现百分比答案，需在调用侧明确「50% → 0.5 还是 50」再扩语义，不要在这里静默猜。
+    """
     content = (text or "").replace("$", " ")
     numbers = _NUMBER_RE.findall(content)
     if not numbers:
