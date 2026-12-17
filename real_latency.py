@@ -46,13 +46,20 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 import config
 from device_env import UnknownDeviceError
 from edge_env import LocalApiClient
-from interfaces import DeviceState, LinkState, NetworkInfo, SparkLinkRadio
+from interfaces import (
+    LINK_RECV_TIMEOUT_MS,
+    DeviceState,
+    LinkState,
+    NetworkInfo,
+    SparkLinkRadio,
+)
 from mesh_env import (
     AuthenticationError,
+    InMemorySparkLinkRadio,
+    LinkLostError,
     MeshAuthenticator,
     MeshDeviceRegistry,
     SparkLinkMedium,
-    InMemorySparkLinkRadio,
 )
 from scoring_pipeline import ApiResult
 
@@ -492,7 +499,12 @@ class RttMeasurer:
         nonce = secrets.token_bytes(16)
         start = time.perf_counter()
         self._radio.send(link, _encode_ping(nonce))
-        raw = self._radio.recv(link)
+        try:
+            raw = self._radio.recv(link, timeout_ms=LINK_RECV_TIMEOUT_MS)
+        except (TimeoutError, ConnectionError) as exc:
+            # pong 超时/断连：链路不可用，抛 LinkLostError 交由上层断连恢复重试，
+            # 而不是无限阻塞（真硬件 pong 丢失时会卡死，m15）。
+            raise LinkLostError(link) from exc
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         _decode_pong(raw, nonce)
         return elapsed_ms

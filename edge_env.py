@@ -128,16 +128,17 @@ class LocalApiClient:
             input_tokens = 0
             output_tokens = 0
             if usage:
-                input_tokens = (
-                    getattr(usage, "input_tokens", None)
-                    or getattr(usage, "prompt_tokens", None)
-                    or 0
-                )
-                output_tokens = (
-                    getattr(usage, "output_tokens", None)
-                    or getattr(usage, "completion_tokens", None)
-                    or 0
-                )
+                # 用 is None 判断而非 `or`：0 是合法 token 数，`or` 会短路到 fallback。
+                input_tokens = getattr(usage, "input_tokens", None)
+                if input_tokens is None:
+                    input_tokens = getattr(usage, "prompt_tokens", None)
+                if input_tokens is None:
+                    input_tokens = 0
+                output_tokens = getattr(usage, "output_tokens", None)
+                if output_tokens is None:
+                    output_tokens = getattr(usage, "completion_tokens", None)
+                if output_tokens is None:
+                    output_tokens = 0
 
             return ApiResult(
                 status="ok",

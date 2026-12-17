@@ -33,7 +33,7 @@ import secrets
 from typing import Callable
 
 from device_env import ModelExecutionError, UnknownDeviceError
-from interfaces import Context, DeviceState, InferenceResult, ModelExecutor
+from interfaces import CallFailure, Context, DeviceState, InferenceResult, ModelExecutor
 from interfaces.sparklink import (
     LINK_RECV_TIMEOUT_MS,
     LinkId,
@@ -52,7 +52,7 @@ DEFAULT_MESH_PSK = b"agentrouter-mesh-psk"
 # ---------------------------------------------------------------- 异常
 
 
-class AuthenticationError(RuntimeError):
+class AuthenticationError(CallFailure):
     """设备间握手认证失败（挑战-响应校验不通过，对端密钥不匹配/未应答）。"""
 
     def __init__(self, device_id: str) -> None:

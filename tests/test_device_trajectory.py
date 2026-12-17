@@ -108,6 +108,29 @@ def test_step_to_from_dict_roundtrip():
     assert restored == step
 
 
+def test_step_to_from_dict_preserves_messages():
+    # 原始多轮 messages 随轨迹落盘（m13），供轨迹重训原样恢复训练分布。
+    step = DeviceTrajectoryStep(
+        instance_id="inst1",
+        step_index=0,
+        benchmark="qmsum",
+        context="user: c",
+        ranked=(STRONG,),
+        scores={STRONG: 1.0},
+        selected_model_id=STRONG,
+        selected_device_id="d",
+        is_cloud=False,
+        output=None,
+        messages=(
+            {"role": "user", "content": "第一步"},
+            {"role": "assistant", "content": "答"},
+        ),
+        observations={STRONG: _obs()},
+    )
+    restored = step_from_dict(step_to_dict(step))
+    assert restored.messages == step.messages
+
+
 def test_estimate_tokens():
     assert estimate_tokens(None) == 0
     assert estimate_tokens("") == 0
@@ -359,6 +382,22 @@ def test_collect_device_trajectories_limit_takes_first_n(tmp_path: Path):
     assert len(calls) == 2
     assert isinstance(summary, DeviceCollectionSummary)
     assert summary.trajectories_path.endswith("t.jsonl")
+
+
+def test_collect_device_trajectories_unifies_idless_fallback(tmp_path: Path):
+    """:无任何 id 的记录：分组占位与 step.instance_id 同口径（m18），去重不再撞 ``?@step``。"""
+    collector, store, _ = _collector(tmp_path)
+    recs = [
+        {"step_index": 0, "benchmark": "qmsum", "messages": [{"role": "user", "content": "a"}]},
+        {"step_index": 1, "benchmark": "qmsum", "messages": [{"role": "user", "content": "b"}]},
+    ]
+    summary = collect_device_trajectories(collector, recs)
+    assert summary.collected == 2
+    ids = [s.instance_id for s in store.load()]
+    # 分组与落盘一致地使用 __single_{i} 占位，而非一处分组用占位、一处落盘用 "?"。
+    assert ids == ["__single_0", "__single_1"]
+    prefixes = [s.prefix_id for s in store.load()]
+    assert prefixes == ["__single_0@0", "__single_1@1"]
 
 
 # ---------------------------------------------------------------- judge 接线 + 未接 judge 拒绝

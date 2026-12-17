@@ -372,7 +372,12 @@ class LiveDeviceRegistry:
             profile_id = self._profiles.get(device_id)
             if profile_id is None:
                 continue  # 未 reconcile 到画像的设备不参与路由
-            sample = self._collector.latest(device_id)
+            try:
+                sample = self._collector.latest(device_id)
+            except KeyError:
+                # 已 reconcile 但尚未心跳（无快照）的设备：跳过而非 KeyError 击穿
+                # query()（m16）；discover() 会先 heartbeat，query() 也可能在心跳前被调。
+                continue
             busy = self._busy.get(device_id)
             states.append(
                 to_device_state(
@@ -407,6 +412,11 @@ def _default_standard_tps(model_id: str) -> float:
     return float(profile.output_tps) if profile is not None else 1.0
 
 
+# 折扣 d = 实测速度 ÷ 标准速度 的**上限**：实测不会稳定超过标准 2×（异常值/量纲错误
+# 会把 d 顶爆进而扭曲排序），夹到 [0, MAX_DISCOUNT_RATIO]（m17）。
+MAX_DISCOUNT_RATIO = 2.0
+
+
 class DiscountEMA:
     """设备折扣 d = 本端实测输出速度 ÷ 画像标准输出速度，EMA 平滑（§2④ 校准）。
 
@@ -434,7 +444,10 @@ class DiscountEMA:
         standard = self._standard_tps(model_id)
         if standard <= 0:
             return self._default
-        return measured_output_tps / standard
+        if not math.isfinite(measured_output_tps) or measured_output_tps <= 0:
+            # 实测无效/非正（NaN/负/0）：设备无可用吞吐 → 折扣 0，不再返负或 NaN ratio。
+            return 0.0
+        return min(MAX_DISCOUNT_RATIO, measured_output_tps / standard)
 
     def set_initial(self, device_id: str, model_id: str, measured_output_tps: float) -> float:
         """初始加载测：设 d0 = 实测速度 / 标准速度，返回 d0。"""

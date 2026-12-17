@@ -255,6 +255,8 @@ def test_evaluate_routed_vs_strong_matches_strong_baseline():
         table[p][STRONG].correct for p in _answer_table() if table[p][STRONG].correct is not None
     ]
     assert abs(cmp.strong_correct_rate - (sum(strong_correct) / len(strong_correct))) < 1e-9
+    # 全量强基线（m2）：与配对子集区分；本用例两者恰好一致（所有前缀都有选中 verdict）。
+    assert abs(cmp.strong_correct_rate_full - (sum(strong_correct) / len(strong_correct))) < 1e-9
     assert 0.0 <= cmp.routed_correct_rate <= 1.0
     # 时延 = input/input_tps + output/output_tps 的均值，非负。
     assert cmp.routed_latency_s >= 0
@@ -283,8 +285,10 @@ def test_evaluate_routing_seed_produces_valid_metrics():
     assert 0.0 <= result.model_ndcg <= 1.0 + 1e-9
     assert 0.0 <= result.routed_correct_rate <= 1.0
     assert 0.0 <= result.strong_correct_rate <= 1.0
+    assert 0.0 <= result.strong_correct_rate_full <= 1.0
     # strong 全对 → 强基线正确率 = 1.0。
     assert abs(result.strong_correct_rate - 1.0) < 1e-9
+    assert abs(result.strong_correct_rate_full - 1.0) < 1e-9
     assert result.routed_latency_s >= 0
     assert result.strong_latency_s >= 0
 
@@ -316,5 +320,5 @@ def test_evaluate_tier_baseline_nan_when_no_judged():
 def test_mean_std():
     mean, std = routing_eval._mean_std([2.0, 4.0])
     assert mean == 3.0
-    assert abs(std - 1.0) < 1e-9
+    assert abs(std - math.sqrt(2.0)) < 1e-9  # 样本标准差 ÷(n−1)，非总体 ÷n（m4）
     assert math.isnan(routing_eval._mean_std([])[0])

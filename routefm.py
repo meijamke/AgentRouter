@@ -86,6 +86,8 @@ def normalize_latency(latencies: Sequence[float]) -> tuple[float, ...]:
     退化情形（组内 max==min，如 8 条全同时延）→ 全 0（无相对差异，中性）。
     """
     values = [float(x) for x in latencies]
+    if not values:
+        return ()  # 空序列前置守卫：避免 min() ValueError
     lo = min(values)
     hi = max(values)
     if hi <= lo:

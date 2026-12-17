@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from interfaces.device_state import DeviceState, NetworkInfo
 from interfaces.protocols import (
+    CallFailure,
     Context,
     DeviceRegistry,
     InferenceResult,
@@ -23,6 +24,7 @@ from interfaces.sparklink import (
 )
 
 __all__ = [
+    "CallFailure",
     "Context",
     "InferenceResult",
     "DeviceState",

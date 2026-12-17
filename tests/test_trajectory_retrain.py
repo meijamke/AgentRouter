@@ -114,6 +114,38 @@ def test_steps_to_records():
     assert rec["messages"][0]["content"].startswith("user: prefix ")
 
 
+def test_steps_to_records_preserves_original_messages():
+    # 真实多轮 messages 原样保留（m13），不再把 context 拍成单条 user 丢多轮结构。
+    msgs = [
+        {"role": "user", "content": "第一步"},
+        {"role": "assistant", "content": "回答"},
+        {"role": "user", "content": "继续"},
+    ]
+    step = DeviceTrajectoryStep(
+        instance_id="inst0",
+        step_index=0,
+        benchmark="qmsum",
+        context="user: c",
+        ranked=(STRONG,),
+        scores={STRONG: 1.0},
+        selected_model_id=STRONG,
+        selected_device_id="d",
+        is_cloud=False,
+        output="out",
+        messages=tuple(msgs),
+        observations={STRONG: _obs(True)},
+    )
+    rec = steps_to_records([step])["inst0@0"]
+    assert rec["messages"] == msgs
+
+
+def test_steps_to_records_falls_back_to_single_user_message():
+    # 旧格式/合成 step（无原始 messages）→ 回退成单条 user 消息。
+    step = _step("inst0")
+    rec = steps_to_records([step])["inst0@0"]
+    assert rec["messages"] == [{"role": "user", "content": step.context}]
+
+
 def test_dataset_from_steps():
     steps = [_step("inst0"), _step("inst1")]
     answer_table, records = dataset_from_steps(steps)
@@ -207,6 +239,20 @@ def test_save_gate_rejects_degradation():
     assert retrained_beats_baseline(0.80, 0.85) is False         # 退化：拒绝
     assert retrained_beats_baseline(0.80, 0.80) is False         # 打平：严格优于才放行
     assert retrained_beats_baseline(0.80 + 5e-10, 0.80) is False  # 容差内：拒绝
+
+
+def test_main_empty_seeds_short_circuits(monkeypatch, capsys):
+    """--seeds "" → 空种子立即报错返回，不继续训练/保存（m14）。"""
+    steps = [_step("inst0")]
+    monkeypatch.setattr(trajectory_retrain, "load_device_trajectories", lambda path=None: steps)
+
+    def _boom(_args):
+        raise AssertionError("空种子应在基线训练前短路")
+
+    monkeypatch.setattr(trajectory_retrain, "_load_or_train_baseline", _boom)
+    rc = trajectory_retrain.main(["--seeds", ""])
+    assert rc == 1
+    assert "种子列表不能为空" in capsys.readouterr().out
 
 
 def test_main_save_refuses_on_degradation(monkeypatch, tmp_path):

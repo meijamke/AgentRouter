@@ -293,10 +293,10 @@ def test_agent_failover_within_same_model_to_second_device():
     assert [d for d, _, _ in channel.calls] == ["device-a", "device-b"]
 
 
-def test_agent_failover_on_generic_exception():
+def test_agent_failover_on_connection_error():
     class _Boom:
         def call(self, device_id, model_id, ctx):
-            raise RuntimeError("network down")
+            raise ConnectionError("network down")
 
     registry = FakeRegistry(make_device("device-a", MODEL_WEAK))
     executor = FakeExecutor(result=("cloud-out", 3.0))
@@ -304,11 +304,28 @@ def test_agent_failover_on_generic_exception():
 
     selection, (output, _) = agent.run([MODEL_WEAK], CTX)
 
-    # 唯一本地候选失败 → 上云；返回的实际选择 = cloud。
+    # 唯一本地候选失败（已知链接错误）→ 上云；返回的实际选择 = cloud。
     assert selection.is_cloud is True
     assert selection.model_id is None and selection.device_id is None
     assert output == "cloud-out"
     assert executor.calls == [(MODEL_WEAK, CTX)]
+
+
+def test_agent_does_not_swallow_programming_errors():
+    # 编程缺陷（ValueError/TypeError 等）不是调用失败，应原样上抛（m1），
+    # 而不是被 except 吞掉当「换机兜底」掩盖 bug。
+    class _Boom:
+        def call(self, device_id, model_id, ctx):
+            raise ValueError("bug in channel impl")
+
+    agent = Agent(
+        InstanceSelector(FakeRegistry(make_device("device-a", MODEL_WEAK))),
+        _Boom(),
+        FakeExecutor(),
+    )
+
+    with pytest.raises(ValueError, match="bug in channel impl"):
+        agent.run([MODEL_WEAK], CTX)
 
 
 # ------------------------------------------------------------------ 上云询问

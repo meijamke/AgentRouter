@@ -24,6 +24,7 @@ from real_telemetry import (
     DEFAULT_BATTERY_WHEN_UNKNOWN_PCT,
     DEFAULT_SIGNAL_WHEN_UNKNOWN,
     DEFAULT_TEMPERATURE_WHEN_UNKNOWN_C,
+    MAX_DISCOUNT_RATIO,
     DiscountEMA,
     LiveDeviceRegistry,
     SimulatedDeviceTelemetrySource,
@@ -323,6 +324,18 @@ def test_live_registry_skips_devices_without_profile_reconcile():
     assert registry.discover() == []
 
 
+def test_live_registry_skips_unheartbeat_devices():
+    # 已 reconcile（有 profile）但尚未心跳的设备：query() 跳过而非 latest() KeyError（m16）。
+    src = _FixedSource(_sample("device-weak"))
+    registry = LiveDeviceRegistry(
+        TelemetryCollector({"device-weak": src}), {"device-weak": "model:x"}
+    )
+    assert registry.query() == []  # 未心跳 → 无快照 → 跳过
+    registry.discover()  # 先心跳
+    states = registry.query()
+    assert len(states) == 1 and states[0].device_id == "device-weak"
+
+
 # ---------------------------------------------------------------- 折扣 EMA 校准
 
 
@@ -359,6 +372,15 @@ def test_discount_ema_tracks_thermal_throttling_decay():
     discounts = [ema.observe("d", "m", v) for v in values[1:]]
     assert discounts == sorted(discounts, reverse=True)  # 单调不增
     assert discounts[-1] < 0.6  # 明显低于初始 d=1.0，跟上降频
+
+
+def test_discount_ema_clamps_ratio_and_rejects_nonpositive():
+    # 实测速度无界 → 夹到 [0, MAX_DISCOUNT_RATIO]；负/0/NaN → 折扣 0（m17）。
+    ema = DiscountEMA(standard_tps=lambda _: 100.0)
+    assert ema.set_initial("d1", "m", 10000.0) == MAX_DISCOUNT_RATIO  # 顶爆 → 夹上限
+    assert ema.set_initial("d2", "m", -5.0) == 0.0  # 负 → 0，不返负 ratio
+    assert ema.observe("d3", "m", 0.0) == 0.0
+    assert ema.observe("d4", "m", float("nan")) == 0.0
 
 
 def test_output_tps_from_run():

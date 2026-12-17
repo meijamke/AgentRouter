@@ -70,6 +70,11 @@ def test_normalize_latency_degenerate_is_neutral():
     assert normalize_latency([5.0, 5.0, 5.0]) == (0.0, 0.0, 0.0)
 
 
+def test_normalize_latency_empty_returns_empty_tuple():
+    # 空序列前置守卫：不崩 min()（m9）。
+    assert normalize_latency([]) == ()
+
+
 def test_renormalize_uses_only_subset():
     obs = [
         BehaviorObservation(_qvec(0), 1.0, 100.0, 99.9),

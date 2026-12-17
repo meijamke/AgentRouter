@@ -27,7 +27,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
@@ -154,7 +153,16 @@ def composite_skill_profile(
 
     夹到 ``[0, 1]``（skill 正确率有界），使复合画像能力落在 score 训练分布（skill ∈ [0,1]）
     内；缺聚合者观测的 skill 回退到 offset（与 config 静态占位一致）。
+
+    **待实测占位（红线）**：正 ``offset`` 预设 MoA 必有稳定协作增益，但该增益尚未实测回填，
+    与「不预设稳定增益」红线有张力，仅作 M3.5-④ 落地占位。真实复合评测出来后，把实测的
+    per-skill 正确率写进 ``skill_profile[COMPOSITE_ID]`` 即**回填入口**：本函数检测到
+    ``skill_profile`` 已含复合画像实测值时直接采信，不再走 offset 内插。
     """
+    measured = skill_profile.get(COMPOSITE_ID)
+    if measured:
+        return {s: float(measured.get(s, 0.0)) for s in skill_eval.SKILLS}
+
     aggregator_id = config.MODEL_PROFILES[COMPOSITE_ID].aggregator
     agg = skill_profile.get(aggregator_id, {})
     return {
@@ -294,11 +302,14 @@ def per_model_correct_rates(answer_table: AnswerTable) -> dict[str, float]:
 
 
 def differentiation_rate(answer_table: AnswerTable) -> float:
-    """分化任务占比 = 「弱对错口径：weak 错 且 strong 对」的前缀占比。
+    """分化任务占比 = 「weak 错 且 strong 对」的前缀占比（**落地简化口径**，非 §9 集合口径）。
 
-    对应 §1 / §9「弱模型正确率 < 0.6 且 强模型正确率 ≥ 0.9 的任务占比」的 per-前缀
-    可落户口径：弱模型答错（等价于该前缀上弱正确率 0 < 0.6）且强模型答对（等价于该
-    前缀上强正确率 1 ≥ 0.9）的任务，占 weak/strong 均已被判定的前缀比例。
+    §1 / §9 的原始口径是**集合**口径：弱模型整体正确率 < 0.6 且强模型整体正确率 ≥ 0.9
+    的任务占比（在一批任务上聚合成两个比例再比较）。本函数是 per-前缀的**二值简化**：
+    弱模型答错（该前缀弱正确率 0 < 0.6）且强模型答对（该前缀强正确率 1 ≥ 0.9）即计入，
+    占 weak/strong 均已被判定的前缀比例。二者在单前缀上等价，但聚合后的数值可与集合口径
+    不同（例如弱模型各前缀分散对错时，二值口径会高估「弱整体 <0.6」的那批），使用时须
+    理解这是「可随时离线验的落地近似」，不是 §9 的集合口径复现。
     """
     n = 0
     differentiated = 0
@@ -323,7 +334,8 @@ class RoutedVsStrong:
 
     n_prefixes: int
     routed_correct_rate: float
-    strong_correct_rate: float
+    strong_correct_rate: float  # 配对子集：路由选中也有 verdict 的那批前缀上的强正确率
+    strong_correct_rate_full: float  # 全量强基线：所有 strong 有 verdict 的前缀（真正「全用最强」）
     routed_latency_s: float  # 处理时延估算均值（input/input_tps + output/output_tps）
     strong_latency_s: float
 
@@ -348,6 +360,7 @@ def evaluate_routed_vs_strong(
     selector = InstanceSelector(StaticDeviceRegistry())
     routed_corrects: list[bool] = []
     strong_corrects: list[bool] = []
+    strong_corrects_full: list[bool] = []
     routed_lat: list[float] = []
     strong_lat: list[float] = []
 
@@ -358,6 +371,8 @@ def evaluate_routed_vs_strong(
         strong_entry = answer_table.get(q.prefix_id, {}).get(STRONG_ID)
         if strong_entry is None or strong_entry.correct is None:
             continue  # 强模型未判定 → 无基线，跳过
+        # 全量强基线：与路由是否选中无关，只要 strong 有 verdict 就计入。
+        strong_corrects_full.append(bool(strong_entry.correct))
 
         selector.reset()  # 每条 prefix 是一个新请求：清掉上一前缀的锁/失败集合
         result = route_models(
@@ -382,6 +397,7 @@ def evaluate_routed_vs_strong(
         n_prefixes=len(routed_corrects),
         routed_correct_rate=_mean([1.0 if c else 0.0 for c in routed_corrects]),
         strong_correct_rate=_mean([1.0 if c else 0.0 for c in strong_corrects]),
+        strong_correct_rate_full=_mean([1.0 if c else 0.0 for c in strong_corrects_full]),
         routed_latency_s=_mean(routed_lat),
         strong_latency_s=_mean(strong_lat),
     )
@@ -443,6 +459,7 @@ class RoutingSeedResult:
     speed_ndcg: float
     routed_correct_rate: float
     strong_correct_rate: float
+    strong_correct_rate_full: float
     routed_latency_s: float
     strong_latency_s: float
     latency_savings_s: float
@@ -503,6 +520,7 @@ def evaluate_routing_seed(
         speed_ndcg=_mean([train.ndcg(o, q.values) for o, q in zip(speed_orders, test_queries)]),
         routed_correct_rate=cmp.routed_correct_rate,
         strong_correct_rate=cmp.strong_correct_rate,
+        strong_correct_rate_full=cmp.strong_correct_rate_full,
         routed_latency_s=cmp.routed_latency_s,
         strong_latency_s=cmp.strong_latency_s,
         latency_savings_s=cmp.latency_savings_s,
@@ -512,11 +530,8 @@ def evaluate_routing_seed(
 # ---------------------------------------------------------------- CLI
 
 def _mean_std(values: Sequence[float]) -> tuple[float, float]:
-    if not values:
-        return float("nan"), float("nan")
-    mean = sum(values) / len(values)
-    var = sum((v - mean) ** 2 for v in values) / len(values)
-    return mean, math.sqrt(var)
+    """多种子均值 ± **样本**标准差（委托 :func:`train.mean_std`，÷(n−1) 口径）。"""
+    return train.mean_std(values)
 
 
 def _fmt(mean: float, std: float) -> str:
@@ -578,7 +593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"seed {seed}: train={r.train_queries} test={r.test_queries} "
             f"NDCG(model/quality/speed)={r.model_ndcg:.4f}/{r.quality_ndcg:.4f}/{r.speed_ndcg:.4f} "
-            f"routed={r.routed_correct_rate:.4f} strong={r.strong_correct_rate:.4f}"
+            f"routed={r.routed_correct_rate:.4f} strong(full/paired)={r.strong_correct_rate_full:.4f}/{r.strong_correct_rate:.4f}"
         )
 
     model_ndcg_m, model_ndcg_s = _mean_std([r.model_ndcg for r in results])
@@ -586,6 +601,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     speed_ndcg_m, speed_ndcg_s = _mean_std([r.speed_ndcg for r in results])
     routed_m, routed_s = _mean_std([r.routed_correct_rate for r in results])
     strong_m, strong_s = _mean_std([r.strong_correct_rate for r in results])
+    strong_full_m, strong_full_s = _mean_std([r.strong_correct_rate_full for r in results])
     routed_lat_m, _ = _mean_std([r.routed_latency_s for r in results])
     strong_lat_m, _ = _mean_std([r.strong_latency_s for r in results])
 
@@ -594,7 +610,8 @@ def main(argv: Sequence[str] | None = None) -> int:
           f"quality-only={_fmt(quality_ndcg_m, quality_ndcg_s)}  "
           f"speed-only={_fmt(speed_ndcg_m, speed_ndcg_s)}")
     print(f"路由选中模型正确率 : {_fmt(routed_m, routed_s)}   "
-          f"全用最强模型正确率 : {_fmt(strong_m, strong_s)}")
+          f"全用最强模型正确率 : {_fmt(strong_full_m, strong_full_s)}"
+          f"（配对子集 {_fmt(strong_m, strong_s)}）")
     print(f"处理时延估算(秒)   : routed={routed_lat_m:.3f}  strong={strong_lat_m:.3f}  "
           f"省延迟={strong_lat_m - routed_lat_m:.3f}")
 

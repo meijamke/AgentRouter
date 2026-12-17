@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
@@ -42,11 +43,8 @@ class WdScanRow:
 
 
 def _mean_std(values: Sequence[float]) -> tuple[float, float]:
-    if not values:
-        return float("nan"), float("nan")
-    mean = sum(values) / len(values)
-    var = sum((v - mean) ** 2 for v in values) / len(values)
-    return mean, math.sqrt(var)
+    """多种子均值 ± **样本**标准差（委托 :func:`train.mean_std`，÷(n−1) 口径）。"""
+    return train.mean_std(values)
 
 
 def scan_wd(
@@ -65,6 +63,8 @@ def scan_wd(
     每个 w_d 独立地在 held-out 前缀上测「路由选中模型正确率 + 处理时延 + NDCG」，
     全部离线（correct/时延查 answer_table），不碰真实 API。
     """
+    if not seeds:
+        raise ValueError("seeds 不能为空：至少提供一个随机种子（m21 空种子守卫）。")
     rows: list[WdScanRow] = []
     for w_d in w_d_grid:
         results = [
@@ -177,6 +177,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     records = train.load_records(data_dir=args.data_dir)
     w_ds = [float(x) for x in args.w_ds.split(",") if x.strip() != ""]
     seeds = [int(s) for s in args.seeds.split(",") if s.strip() != ""]
+    if not seeds:
+        print("种子不能为空；请用 --seeds 0,1,2,... 提供至少一个随机种子。", file=sys.stderr)
+        return 1
 
     print(f"answer_table 前缀数 : {len(answer_table)}")
     print(f"w_d 网格            : {w_ds}")
@@ -217,14 +220,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     medium_correct_full = full["medium"][0]
     strong_latency_full = full["strong"][1]
 
+    # 空数据/NaN 前置守卫：基线或扫描结果不可用时跳过结论诊断，不把 NaN 静默当 0.0（m20）。
+    finite_rows = [
+        r for r in rows
+        if math.isfinite(r.correct_rate_mean) and math.isfinite(r.latency_mean)
+    ]
+    if not finite_rows or not math.isfinite(medium_correct) or not math.isfinite(strong_latency):
+        print("\n无可用 baseline 或扫描结果（answer_table 为空，或缺少 medium/strong 判定），跳过结论诊断。")
+        return 0
+
     print("\n===== 结论（落在 medium↔strong 帕累托前沿段）=====")
-    print(f"落点判据：路由正确率 > medium-only 正确率（held-out {medium_correct:.4f} / "
-          f"全量 {medium_correct_full:.4f}）且 处理时延 < strong-only 时延"
-          f"（held-out {strong_latency:.3f}s / 全量 {strong_latency_full:.3f}s）")
+    print(f"落点判据：路由正确率均值 − 1σ > medium-only 正确率（held-out {medium_correct:.4f} / "
+          f"全量 {medium_correct_full:.4f}）且 处理时延均值 + 1σ < strong-only 时延"
+          f"（held-out {strong_latency:.3f}s / 全量 {strong_latency_full:.3f}s）；"
+          f"±1σ 容差避免把噪声当达标（m20）。")
 
     winners = [
-        r for r in rows
-        if r.correct_rate_mean > medium_correct and r.latency_mean < strong_latency
+        r for r in finite_rows
+        if r.correct_rate_mean - r.correct_rate_std > medium_correct
+        and r.latency_mean + r.latency_std < strong_latency
     ]
     if winners:
         best = max(winners, key=lambda r: r.correct_rate_mean)
@@ -235,7 +249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     else:
         # 无严格达标点时，提示正确率最接近 medium-only 的点（仅作诊断，不伪造达标）。
-        best = min(rows, key=lambda r: max(0.0, medium_correct - r.correct_rate_mean))
+        best = min(finite_rows, key=lambda r: max(0.0, medium_correct - r.correct_rate_mean))
         print(
             f"扫描网格内无 w_d 同时满足「正确率 > medium-only 且 时延 < strong-only」。"
             f"正确率最接近 medium-only 的是 w_d={best.w_d:.2f}："

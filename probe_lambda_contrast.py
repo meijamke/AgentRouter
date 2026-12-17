@@ -19,6 +19,9 @@ from router import LAMBDA_QUALITY, LAMBDA_LATENCY
 
 def main() -> None:
     answer_table = train.load_answer_table()
+    if not answer_table:
+        print("answer_table 为空：请先跑 M1 ④a④b 产出 runs/verdicts 后再做 λ 对照（m22 空数据守卫）。")
+        return
     records = train.load_records()
     benchmark_of = {p: records[p].get("benchmark", "") for p in records if p in answer_table}
     skill_profile = skill_eval.build_skill_profile(answer_table, benchmark_of)
@@ -30,6 +33,9 @@ def main() -> None:
 
     # 单模型基线 NDCG@λ=1.0（λ 条件化不牺牲原排序质量）。
     base_qs = train.build_queries(answer_table, records, skill_profile, lam=1.0)
+    if not base_qs:
+        print("没有含 correct 非 None 候选的 prefix，无法做 λ 对照（请先产出 verdicts）。")
+        return
     orders = [train.predict_order(model, q) for q in base_qs]
     ndcg1 = sum(train.ndcg(o, q.values) for o, q in zip(orders, base_qs)) / len(base_qs)
 

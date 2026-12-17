@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import Any
 
 import config
-from interfaces import Context, InferenceResult, ModelExecutor
+from interfaces import CallFailure, Context, InferenceResult, ModelExecutor
 from interfaces.device_state import DeviceState, NetworkInfo
 from scoring_pipeline import ApiClient, DEFAULT_TIMEOUT_S, OpenAIApiClient
 
@@ -105,7 +105,7 @@ class StaticDeviceRegistry:
 
 # ---------------------------------------------------------------- 异常
 
-class ModelExecutionError(RuntimeError):
+class ModelExecutionError(CallFailure):
     """模型调用失败（超时/网络/鉴权/解析等，``status != "ok"``）。
 
     携带 ``status`` / ``latency_ms`` / ``detail``，供 agent 捕获后回实例选择层
