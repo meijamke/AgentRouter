@@ -28,6 +28,8 @@
 - ``AGENTROUTER_MATERIALIZE_OUT``：输出 JSONL 文件（单 benchmark）或目录（``all``）；
 - ``AGENTROUTER_SWEBENCH_DATASET``：SWE-bench 数据集 id（默认 ``princeton-nlp/SWE-bench_Verified``）；
 - ``AGENTROUTER_SWEBENCH_SPLIT``：SWE-bench split（默认 ``test``）；
+- ``AGENTROUTER_PINCHBENCH_SKILL_DIR`` / ``AGENTROUTER_PINCHBENCH_GRADE_SCORES``：pinchbench
+  skill 目录 / 参考评分文件（⑧c，见 :mod:`materialize_pinchbench`）；
 - ``HF_ENDPOINT``：Hugging Face 镜像（如 ``https://hf-mirror.com``），由 datasets 库和图
   下载脚本共同遵循。
 
@@ -51,6 +53,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from execution_agent import ExecutionError, SwebenchInstance, materialize_swebench_instances
+from materialize_pinchbench import load_pinchbench_fields
 from ood_eval import EXECUTION_BENCHMARKS
 from twinrouterbench.loader import iter_question_bank
 
@@ -74,7 +77,7 @@ class MaterializeError(RuntimeError):
 
 
 class MaterializeUnavailable(MaterializeError):
-    """该 benchmark 的 loader 尚未实现（⑧b bfcl / ⑧c pinchbench），如实记缺失、不伪造。"""
+    """该 benchmark 的 loader 尚未实现（⑧b bfcl），如实记缺失、不伪造。"""
 
 
 # ---------------------------------------------------------------- 统一 schema
@@ -138,9 +141,10 @@ def load_swebench_fields(
 
 
 # benchmark -> loader：函数(instance_ids, opts) -> {instance_id: 字段 dict}。
-# ⑧b（bfcl）/⑧c（pinchbench）各自把 loader 注册进来即可，不动编排/schema/续跑层。
+# ⑧b（bfcl）把 loader 注册进来即可（⑧c pinchbench 已注册），不动编排/schema/续跑层。
 LOADERS: dict[str, Callable[[Sequence[str], Mapping[str, Any] | None], dict[str, dict[str, Any]]]] = {
     "swebench": load_swebench_fields,
+    "pinchbench": load_pinchbench_fields,
 }
 
 
@@ -151,14 +155,14 @@ def materialize_fields(
 ) -> dict[str, dict[str, Any]]:
     """按 benchmark 分派到对应 loader，返回 ``{instance_id: materialized 字段 dict}``。
 
-    未实现的执行型 benchmark（bfcl/pinchbench，⑧b/⑧c）抛 :class:`MaterializeUnavailable`。
+    未实现的执行型 benchmark（bfcl，⑧b）抛 :class:`MaterializeUnavailable`。
     """
     loader = LOADERS.get(benchmark)
     if loader is None:
         if benchmark in EXECUTION_BENCHMARKS:
             raise MaterializeUnavailable(
                 f"benchmark {benchmark!r} 的 materialize loader 尚未实现"
-                "（bfcl 由 M3-⑧b、pinchbench 由 M3-⑧c 补，见 docs/M3缺口审视报告与工单拆分.md §4.4）"
+                "（bfcl 由 M3-⑧b 补，见 docs/M3缺口审视报告与工单拆分.md §4.4）"
             )
         raise ValueError(f"未知 benchmark：{benchmark!r}；可选 {EXECUTION_BENCHMARKS}")
     return loader(instance_ids, opts)

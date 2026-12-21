@@ -156,10 +156,9 @@ def test_load_swebench_fields_raises_on_execution_error(monkeypatch: pytest.Monk
 
 
 def test_materialize_fields_unavailable_for_later_tickets():
+    # ⑧c 已把 pinchbench 注册进 LOADERS；仅 bfcl（⑧b）仍留 unavailable。
     with pytest.raises(MaterializeUnavailable, match="尚未实现"):
         materialize_fields("bfcl", ["x"])
-    with pytest.raises(MaterializeUnavailable, match="尚未实现"):
-        materialize_fields("pinchbench", ["x"])
 
 
 def test_materialize_fields_unknown_benchmark():
@@ -365,7 +364,8 @@ def test_main_returns_1_on_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
 
 def test_main_all_runs_each_independently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    monkeypatch.setitem(LOADERS, "swebench", _fake_loader)  # bfcl/pinchbench 保持未实现
+    monkeypatch.setitem(LOADERS, "swebench", _fake_loader)
+    monkeypatch.setitem(LOADERS, "pinchbench", _fake_loader)  # ⑧c 已注册；bfcl 保持未实现
     monkeypatch.setattr(
         materialize_exec,
         "iter_question_bank",
@@ -376,5 +376,6 @@ def test_main_all_runs_each_independently(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert rc == 0  # 未实现不算失败
     assert (outdir / "swebench.jsonl").is_file()
     assert len((outdir / "swebench.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+    assert (outdir / "pinchbench.jsonl").is_file()
+    assert len((outdir / "pinchbench.jsonl").read_text(encoding="utf-8").splitlines()) == 1
     assert not (outdir / "bfcl.jsonl").exists()
-    assert not (outdir / "pinchbench.jsonl").exists()
