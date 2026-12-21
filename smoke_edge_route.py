@@ -1,12 +1,16 @@
 """smoke：M3-③ 一条真实「端侧路由」冒烟（端侧推理 + 星闪直连，**真实跑，不进 pytest**）。
 
-本机 Ollama 已拉取 ``qwen3:0.6b`` 且服务在 ``http://127.0.0.1:11434`` 时：
+三台端侧设备（device-weak/medium/strong）各绑定自己的端侧推理端点（per-device
+``base_url + model_id``，见 ``edge_env.edge_devices``）在共享星闪介质上组网（M3-② 组网
+控制流：发现/认证/直连/交换，真射频 M3 后期接，此处控制流真实执行）：
 
-1. 三台端侧设备（device-weak/medium/strong）在共享星闪介质上组网（M3-② 组网控制流：
-   发现/认证/直连/交换，真射频 M3 后期接，此处控制流真实执行）；
+1. 三台端侧设备在共享星闪介质上组网；
 2. 本地设备 device-strong 星闪发现邻居，用三接口真机实现接线 M1 的 agent 纯逻辑；
 3. router 输出画像 id 排序（弱→中→强）→ 实例选择层命中 device-weak → 星闪直连到对端
-   → 对端用本地 ``qwen3:0.6b`` **真实推理**并回传。
+   → 对端用其本地模型**真实推理**并回传。
+
+端点/模型名可用 ``AGENTROUTER_EDGE_BASE_URL_<TIER>`` / ``AGENTROUTER_EDGE_MODEL_<TIER>``
+覆盖（真机 IP 仅作默认值）；本脚本只消费 ``edge_devices()``，不自己拼 IP。
 
 验收点：命中远程设备（非上云兜底）、输出是真实本地模型回复、延迟为真实端到端延迟。
 
@@ -18,7 +22,7 @@
 
 from __future__ import annotations
 
-from edge_env import EDGE_DEVICE_MODELS, edge_base_url
+from edge_env import edge_devices
 from mesh_env import SparkLinkMedium
 from real_env import EDGE_DEVICE_PROFILES, build_edge_mesh, wire_edge_agent
 
@@ -31,7 +35,7 @@ _CTX = "用一句话回答：7 乘以 8 等于几？"
 def main() -> int:
     medium = SparkLinkMedium()
     node_ids = ["device-weak", "device-medium", "device-strong"]
-    nodes = build_edge_mesh(node_ids, medium)  # 真实端侧推理执行器（惰性构建 Ollama 客户端）
+    nodes = build_edge_mesh(node_ids, medium)  # 真实端侧推理执行器（按设备惰性构建各自端点客户端）
 
     local = nodes[LOCAL_DEVICE_ID]
     local.registry.discover()
@@ -41,7 +45,9 @@ def main() -> int:
     ranked = [EDGE_DEVICE_PROFILES[d] for d in ("device-weak", "device-medium", "device-strong")]
     _, agent = wire_edge_agent(local)
 
-    print(f"端侧推理端点: {edge_base_url()}")
+    print("端侧推理端点:")
+    for device_id, device in edge_devices().items():
+        print(f"  {device_id}: {device.base_url} (模型 {device.model_id})")
     print(f"星闪发现邻居: {sorted(neighbors)}")
     print(f"router 画像排序: {ranked}")
 
@@ -59,7 +65,7 @@ def main() -> int:
 
     selected_device = selection.device_id
     assert selected_device is not None
-    local_model = EDGE_DEVICE_MODELS[selected_device]
+    local_model = edge_devices()[selected_device].model_id
     print(f"实例选择: {(selection.model_id, selection.device_id)}")
     print(
         f"[ok] 端侧路由: {selected_device} 经星闪直连，本地 {local_model} 真实推理"

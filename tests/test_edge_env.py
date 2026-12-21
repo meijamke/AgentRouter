@@ -1,15 +1,18 @@
-"""M3-① edge_env.py 单测（注入 fake client/executor，无网络无真实模型，只验控制流）。
+"""M3-① / M3-⑦a edge_env.py 单测（注入 fake client/executor，无网络无真实模型，只验控制流）。
 
 验证：
-- ``EDGE_DEVICE_MODELS``：device-weak/medium/strong 各绑定一个非空本地模型名；
+- ``EDGE_DEVICES`` / ``edge_devices``：三档设备各绑定 per-device ``base_url + model_id``，
+  环境变量 ``AGENTROUTER_EDGE_BASE_URL_<TIER>`` / ``AGENTROUTER_EDGE_MODEL_<TIER>`` 可覆盖
+  （真机 IP 仅默认值，不硬编码）；
+- ``EDGE_DEVICE_MODELS``：device-weak/medium/strong 各绑定一个非空本地模型名（派生默认值）；
 - ``edge_base_url``：默认返回本机 Ollama 端点，环境变量可覆盖；
 - ``LocalApiClient``：只构造（base_url / timeout 落对），不真实跑网络；
 - ``EdgeModelExecutor``：注入 fake client 测「ctx → messages → complete → (output, latency)」
-  及「status != ok → 抛 ModelExecutionError」的控制流；
+  及「status != ok → 抛 ModelExecutionError」的控制流；``base_url`` 绑定到默认客户端；
 - ``EdgeRemoteChannel``：注入 fake executor 测「device_id → 本地模型名映射 → execute」
-  及「未知设备 → UnknownDeviceError」。
+  及「未知设备 → UnknownDeviceError」；无注入时按设备构建绑定各自端点的 executor。
 
-真实本地推理（Ollama qwen3:0.6b）由 ``smoke_edge_inference.py`` 单独跑，不进 pytest。
+真实本地推理由 ``smoke_edge_inference.py`` 单独跑，不进 pytest。
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from device_env import ModelExecutionError, UnknownDeviceError
 from edge_env import (
     DEFAULT_EDGE_BASE_URL,
     EDGE_DEVICE_MODELS,
+    EDGE_DEVICES,
     EDGE_ENDPOINT_ENV,
     EDGE_MAX_TOKENS,
     EDGE_TIMEOUT_S,
@@ -27,6 +31,7 @@ from edge_env import (
     EdgeRemoteChannel,
     LocalApiClient,
     edge_base_url,
+    edge_devices,
 )
 from scoring_pipeline import ApiResult
 
@@ -47,6 +52,60 @@ def test_edge_base_url_defaults_to_local_ollama(monkeypatch):
 def test_edge_base_url_env_override(monkeypatch):
     monkeypatch.setenv(EDGE_ENDPOINT_ENV, "http://192.168.1.5:11434/v1/")
     assert edge_base_url() == "http://192.168.1.5:11434/v1"
+
+
+# ---------------------------------------------------------------- 每设备端点解析（M3-⑦a）
+
+def test_edge_devices_bind_three_distinct_endpoints():
+    devices = edge_devices()
+    assert set(devices) == {"device-weak", "device-medium", "device-strong"}
+    # 2 主机 3 端点：strong@jiuwen:8081 / medium@synco:8090 / weak@synco:8091。
+    assert devices["device-weak"].base_url == "http://192.168.3.4:8091/v1"
+    assert devices["device-medium"].base_url == "http://192.168.3.4:8090/v1"
+    assert devices["device-strong"].base_url == "http://192.168.3.5:8081/v1"
+    # 三档真实异构模型名（非 M3-① 的 qwen3:0.6b 占位）。
+    assert devices["device-weak"].model_id == "Qwen3.5-0.8B-4bit"
+    assert devices["device-medium"].model_id == "Qwen3.5-9B-4bit"
+    assert devices["device-strong"].model_id == "Qwen3.8-27B-4bit"
+
+
+def test_edge_devices_profile_id_matches_served_tier():
+    devices = edge_devices()
+    assert devices["device-weak"].profile_id == "model:qwen2.5-7b:v1"
+    assert devices["device-medium"].profile_id == "model:qwen2.5-32b:v1"
+    assert devices["device-strong"].profile_id == "model:deepseek-v4.1-flash:v1"
+
+
+def test_edge_devices_env_override_base_url_and_model(monkeypatch):
+    monkeypatch.setenv("AGENTROUTER_EDGE_BASE_URL_STRONG", "http://10.0.0.9:9999/v1/")
+    monkeypatch.setenv("AGENTROUTER_EDGE_MODEL_STRONG", "custom-27b")
+    devices = edge_devices()
+    # 只覆盖 strong 档；端点覆盖时剔除尾部斜杠；模型名覆盖生效。
+    assert devices["device-strong"].base_url == "http://10.0.0.9:9999/v1"
+    assert devices["device-strong"].model_id == "custom-27b"
+    # 其余档位不受影响，仍为默认值。
+    assert devices["device-medium"].base_url == "http://192.168.3.4:8090/v1"
+    assert devices["device-medium"].model_id == "Qwen3.5-9B-4bit"
+
+
+def test_edge_devices_returns_fresh_objects_each_call():
+    a = edge_devices()["device-weak"]
+    b = edge_devices()["device-weak"]
+    assert a is not b
+    assert a == b
+
+
+def test_executor_binds_base_url_to_default_client():
+    executor = EdgeModelExecutor(base_url="http://192.168.3.5:8081/v1")
+    assert executor._ensure_client().base_url == "http://192.168.3.5:8081/v1"
+
+
+def test_remote_channel_builds_per_device_executor_with_base_url(monkeypatch):
+    monkeypatch.setenv("AGENTROUTER_EDGE_BASE_URL_STRONG", "http://10.1.2.3:9999/v1/")
+    channel = EdgeRemoteChannel()  # 无注入 executor → 按设备惰性构建绑定各自端点的执行器
+    executor = channel._executor_for(edge_devices()["device-strong"])
+    assert isinstance(executor, EdgeModelExecutor)
+    assert executor._ensure_client().base_url == "http://10.1.2.3:9999/v1"
 
 
 # ---------------------------------------------------------------- LocalApiClient
@@ -153,7 +212,7 @@ def test_remote_channel_maps_device_id_to_local_model_and_delegates():
     output, latency = channel.call("device-medium", "ignored-model-id", "ctx text")
 
     assert (output, latency) == ("via-device", 42.0)
-    assert executor.calls == [("qwen3:0.6b", "ctx text")]
+    assert executor.calls == [(EDGE_DEVICE_MODELS["device-medium"], "ctx text")]
 
 
 def test_remote_channel_resolves_each_known_device_to_its_local_model():
