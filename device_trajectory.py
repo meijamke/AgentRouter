@@ -550,7 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     import skill_eval
     import train
     import torch
-    from real_env import EDGE_DEVICE_PROFILES, build_edge_mesh, wire_edge_agent
+    from real_env import EDGE_DEVICE_PROFILES, EdgeProfileExecutor, build_edge_mesh, wire_edge_agent
 
     # 路由模型 + 画像特征：--state 只跳过训练，仍从 M1 数据重建 skill_profile——画像特征
     # 必须与训练分布对齐，空 skill_profile 会让预训练 state 用空画像特征前向、路由退化
@@ -572,7 +572,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # 真机接线：三台端侧设备组网，本地 device-strong 星闪发现邻居，复用 agent 纯逻辑。
     from mesh_env import SparkLinkMedium
-    from edge_env import EdgeProfileExecutor
 
     medium = SparkLinkMedium()
     node_ids = ["device-weak", "device-medium", "device-strong"]
