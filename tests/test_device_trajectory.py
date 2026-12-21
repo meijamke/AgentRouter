@@ -440,6 +440,42 @@ def test_main_without_judge_refuses_with_exit_code(capsys):
     assert "未接 judge" in capsys.readouterr().err
 
 
+def test_main_judge_wiring_reaches_edge_profile_executor(monkeypatch, tmp_path: Path, capsys):
+    """⑦b 接线冒烟：--judge + --state 走到真机接线（组网 + EdgeProfileExecutor），不再 ImportError。
+
+    只验接线层：judge 用 fake 密钥（构造 OpenAIApiClient 只读两个 key 字段、不发起网络请求）、
+    跳过 TwinRouterBench 数据加载与训练（``--state`` 用临时 ScoreNet state 直通路由模型）。
+    接线后 records 为空 → 以提示退出；若 EdgeProfileExecutor 仍从 edge_env 导入会在此 ImportError。
+    """
+    import config
+    import train as train_mod
+    import torch
+
+    state_path = tmp_path / "score.pt"
+    torch.save(ScoreNet().state_dict(), state_path)
+
+    monkeypatch.setattr(config, "load_secrets", lambda: config.Secrets("k", "k"))
+    monkeypatch.setattr(train_mod, "load_answer_table", lambda *a, **k: {})
+    monkeypatch.setattr(train_mod, "load_records", lambda *a, **k: {})
+
+    rc = device_trajectory.main(
+        [
+            "--judge",
+            "--limit",
+            "1",
+            "--state",
+            str(state_path),
+            "--trajectories-path",
+            str(tmp_path / "t.jsonl"),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    # 已越过真机接线段：走到 records 为空提示即证明接线（EdgeProfileExecutor import）成功。
+    assert "没有可采集的多步 records" in out
+
+
 # ---------------------------------------------------------------- observe_candidate / invert（T6）
 
 def test_invert_device_profiles_reverses_mapping():
