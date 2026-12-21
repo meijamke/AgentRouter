@@ -1,22 +1,25 @@
 """M3-① 端侧小模型部署：``ModelExecutor`` / ``RemoteChannel`` 的端侧实现（docs/M3-详细设计.md §2①、§5③）。
 
 M3 把 M1 的「云侧大模型 API」换成「端侧本地小模型」。本模块给出 M1 三接口里
-``ModelExecutor`` 的端侧实现，并把 device-weak/medium/strong 各绑定到一个本地可推理端点：
+``ModelExecutor`` 的端侧实现，并把 device-weak/medium/strong 各绑定到**自己的**本地推理端点
+（per-device ``base_url + model_id``，见 :data:`EDGE_DEVICES` / :func:`edge_devices`）：
 
 - :class:`LocalApiClient`：OpenAI-compatible 本地推理客户端（Ollama / llama.cpp server / vLLM），
   ``base_url`` 指向端侧推理端点，本地模型名直接当 ``model=`` 传给 chat completion；
-- :class:`EdgeModelExecutor`：``ModelExecutor`` 端侧实现，真实跑本地小模型；
-- :class:`EdgeRemoteChannel`：``RemoteChannel`` 端侧实现，把 ``device_id`` 绑定到本地模型
-  （1 设备 = 1 本地可推理端点），再交 :class:`EdgeModelExecutor` 跑本地推理。
+- :class:`EdgeModelExecutor`：``ModelExecutor`` 端侧实现，真实跑本地小模型（``base_url``
+  绑定每设备端点）；
+- :class:`EdgeRemoteChannel`：``RemoteChannel`` 端侧实现，把 ``device_id`` 解析到该设备的
+  ``base_url + model_id``（1 设备 = 1 本地可推理端点），再交 :class:`EdgeModelExecutor`
+  跑本地推理。
 
 关键点：
 
-- **真实再推理，严禁 mock**：本地模型由 Ollama 真实拉起（本机已拉取 ``qwen3:0.6b``），
-  :class:`LocalApiClient` 走 ``http://127.0.0.1:11434/v1``（Ollama 的 OpenAI 兼容端点）；
-- **三档退化 + 小参数代替**（M3-① 先验部署骨架）：device-weak/medium/strong 都先降档到
-  已拉取的 ``qwen3:0.6b``（0.5B~1.5B 手表档，M3-详细设计 §2①）；真实异构档位
-  （手机 3~8B / 平板 14~32B / PC 32~72B）在后续真机步骤按设备替换，改
-  :data:`EDGE_DEVICE_MODELS` 即可，代码骨架不变；
+- **真实再推理，严禁 mock**：本地模型由端侧推理服务（Ollama / vLLM 等）真实拉起，
+  :class:`LocalApiClient` 走各设备的本地 OpenAI 兼容端点；
+- **per-device 端点**：三档端侧设备各绑定一个 ``base_url + model_id``（弱 Qwen3.5-0.8B-4bit /
+  中 Qwen3.5-9B-4bit / 强 Qwen3.8-27B-4bit，真机 IP 仅作默认值），端点/模型名可用
+  ``AGENTROUTER_EDGE_BASE_URL_<TIER>`` / ``AGENTROUTER_EDGE_MODEL_<TIER>`` 覆盖，
+  不硬编码 IP；
 - **不新写路由逻辑**：本模块只实现 ``ModelExecutor`` / ``RemoteChannel``，路由器与
   agent 的纯逻辑（InstanceSelector / Agent）复用 M1，不改；
 - **超时即失败**：本地 CPU 推理比云 API 慢，默认超时放宽到 :data:`EDGE_TIMEOUT_S`；
@@ -30,10 +33,12 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from openai import APITimeoutError, OpenAI
 
+import config
 from device_env import ModelExecutionError, UnknownDeviceError
 from interfaces import Context, InferenceResult, ModelExecutor, RemoteChannel
 from scoring_pipeline import ApiClient, ApiResult, ctx_to_messages, usage_tokens
@@ -60,17 +65,83 @@ def edge_base_url() -> str:
     return os.environ.get(EDGE_ENDPOINT_ENV, DEFAULT_EDGE_BASE_URL).rstrip("/")
 
 
-# ---------------------------------------------------------------- 设备 → 本地模型绑定
+# ---------------------------------------------------------------- 每设备端点配置
 
-# device_id → 本地模型名（M3-详细设计 §2① 三档退化到端侧小模型）。
-#
-# M3-① 只验「部署骨架 + 本地推理通路」，故三档先统一降档到本机已拉取的 ``qwen3:0.6b``
-# （0.5B~1.5B 手表档；M1 的 7B/32B/671B 云画像在此退化为同一本地小模型，即「降档代理」）。
-# 真实异构档位（弱 0.5~1.5B / 中 3~8B / 强 14~32B）在后续真机步骤按设备替换模型名即可。
+
+@dataclass(frozen=True, slots=True)
+class EdgeDevice:
+    """一台端侧设备的本地推理目标（per-device 端点 + 模型，对齐 real_latency.LatencyDevice）。
+
+    - ``tier``：档位（weak / medium / strong）；
+    - ``device_id``：逻辑设备 id（device-weak / device-medium / device-strong，星闪组网互认身份）；
+    - ``base_url``：该设备本地 OpenAI 兼容推理端点（含 ``/v1``）；非密钥，可用环境变量覆盖；
+    - ``model_id``：该设备真实部署的本地模型名（真机异构档，非 M3-① 的 ``qwen3:0.6b`` 占位）；
+    - ``profile_id``：该设备服务的 router 画像 id（回填目标，即 ``config.MODEL_TIERS[tier].id``）。
+    """
+
+    tier: str  # weak / medium / strong
+    device_id: str
+    base_url: str
+    model_id: str
+    profile_id: str
+
+
+# 三档端侧设备注册表（device_id → 每设备本地推理目标；docs/M3缺口审视报告与工单拆分.md §2）。
+# 真机 IP 仅作默认值：weak/medium 共置 synco（192.168.3.4），strong 在 jiuwen（192.168.3.5）；
+# 端点/模型名可用 ``AGENTROUTER_EDGE_BASE_URL_<TIER>`` / ``AGENTROUTER_EDGE_MODEL_<TIER>`` 覆盖
+# （见 :func:`edge_devices`），不硬编码 IP。
+EDGE_DEVICES: dict[str, EdgeDevice] = {
+    "device-weak": EdgeDevice(
+        "weak",
+        "device-weak",
+        "http://192.168.3.4:8091/v1",
+        "Qwen3.5-0.8B-4bit",
+        config.MODEL_TIERS["weak"].id,
+    ),
+    "device-medium": EdgeDevice(
+        "medium",
+        "device-medium",
+        "http://192.168.3.4:8090/v1",
+        "Qwen3.5-9B-4bit",
+        config.MODEL_TIERS["medium"].id,
+    ),
+    "device-strong": EdgeDevice(
+        "strong",
+        "device-strong",
+        "http://192.168.3.5:8081/v1",
+        "Qwen3.8-27B-4bit",
+        config.MODEL_TIERS["strong"].id,
+    ),
+}
+
+
+def _edge_env_for(field: str, tier: str, default: str) -> str:
+    """读 ``AGENTROUTER_EDGE_<FIELD>_<TIER>`` 覆盖（端点/模型名非密钥，可用环境变量覆盖）。"""
+    return os.environ.get(f"AGENTROUTER_EDGE_{field}_{tier.upper()}", default)
+
+
+def edge_devices() -> dict[str, EdgeDevice]:
+    """返回三档端侧设备（应用环境变量覆盖后的端点/模型名）。
+
+    操作者真机端点/模型名不同时，用 ``AGENTROUTER_EDGE_BASE_URL_<TIER>`` /
+    ``AGENTROUTER_EDGE_MODEL_<TIER>`` 覆盖，不必改代码。
+    """
+    out: dict[str, EdgeDevice] = {}
+    for device_id, device in EDGE_DEVICES.items():
+        out[device_id] = EdgeDevice(
+            tier=device.tier,
+            device_id=device.device_id,
+            base_url=_edge_env_for("BASE_URL", device.tier, device.base_url).rstrip("/"),
+            model_id=_edge_env_for("MODEL", device.tier, device.model_id),
+            profile_id=device.profile_id,
+        )
+    return out
+
+
+# device_id → 本地模型名（**默认值**，由 :data:`EDGE_DEVICES` 派生；环境变量覆盖见
+# :func:`edge_devices`）。保留此便捷映射供只读展示/断言，不参与端点解析。
 EDGE_DEVICE_MODELS: dict[str, str] = {
-    "device-weak": "qwen3:0.6b",
-    "device-medium": "qwen3:0.6b",
-    "device-strong": "qwen3:0.6b",
+    device_id: device.model_id for device_id, device in EDGE_DEVICES.items()
 }
 
 
@@ -140,18 +211,25 @@ class LocalApiClient:
 class EdgeModelExecutor:
     """M3 ``ModelExecutor`` 端侧实现：真实跑本地小模型。
 
-    把 ``model_id``（本地模型名，如 ``qwen3:0.6b``）交给 :class:`LocalApiClient` 跑一次
-    chat completion，返回 ``(输出文本, 延迟 ms)``。``client`` 可注入 fake 供单测；
-    ``client=None`` 时惰性构建真实本地客户端（真正要跑本地推理才读端点配置）。
+    把 ``model_id``（本地模型名）交给 :class:`LocalApiClient` 跑一次 chat completion，
+    返回 ``(输出文本, 延迟 ms)``。``base_url`` 指定该执行器绑定的端侧推理端点（每设备
+    一个）；None 时回退到 :func:`edge_base_url`（全局默认）。``client`` 可注入 fake 供
+    单测；``client=None`` 时惰性构建真实本地客户端（真正要跑本地推理才读端点配置）。
     """
 
-    def __init__(self, client: ApiClient | None = None, timeout: float = EDGE_TIMEOUT_S) -> None:
+    def __init__(
+        self,
+        client: ApiClient | None = None,
+        timeout: float = EDGE_TIMEOUT_S,
+        base_url: str | None = None,
+    ) -> None:
         self._client = client
         self._timeout = timeout
+        self._base_url = base_url
 
     def _ensure_client(self) -> ApiClient:
         if self._client is None:
-            self._client = LocalApiClient(timeout=self._timeout)
+            self._client = LocalApiClient(base_url=self._base_url, timeout=self._timeout)
         return self._client
 
     def execute(self, model_id: str, ctx: Context) -> InferenceResult:
@@ -166,20 +244,31 @@ class EdgeModelExecutor:
 # ---------------------------------------------------------------- RemoteChannel（端侧）
 
 class EdgeRemoteChannel:
-    """M3 ``RemoteChannel`` 端侧实现：把 ``device_id`` 绑定到本地模型。
+    """M3 ``RemoteChannel`` 端侧实现：把 ``device_id`` 绑定到其本地推理端点 + 模型。
 
-    1 设备 = 1 本地可推理端点（:data:`EDGE_DEVICE_MODELS` 把 device_id 映射到本地模型名），
-    再交 :class:`EdgeModelExecutor` 跑本地推理。传入的 ``model_id``（router 首选画像 id）
-    在 M3-① 不参与重映射——端侧以 device→本地模型绑定为准（M3-③ 再 reconcile router 画像
-    与端侧模型的对应关系），与 M1 ``CloudRemoteChannel`` 的「device_id 映射回模型」一致。
-    ``executor`` 可注入 fake 供单测。
+    1 设备 = 1 本地可推理端点（:func:`edge_devices` 把 device_id 解析到 per-device
+    ``base_url + model_id``），再交 :class:`EdgeModelExecutor` 跑本地推理。传入的
+    ``model_id``（router 首选画像 id）在 M3-① 不参与重映射——端侧以 device→本地模型绑定为准
+    （M3-③ 再 reconcile router 画像与端侧模型的对应关系），与 M1 ``CloudRemoteChannel`` 的
+    「device_id 映射回模型」一致。``executor`` 可注入 fake 供单测；None 时按设备惰性构建
+    绑定该设备端点的真实 :class:`EdgeModelExecutor`（逐设备传入 ``base_url``）。
     """
 
     def __init__(self, executor: ModelExecutor | None = None) -> None:
-        self._executor = executor if executor is not None else EdgeModelExecutor()
+        self._executor = executor  # 注入的共享 executor（单测 fake）；None 时按设备惰性构建
+        self._device_executors: dict[str, ModelExecutor] = {}
+
+    def _executor_for(self, device: EdgeDevice) -> ModelExecutor:
+        if self._executor is not None:
+            return self._executor
+        executor = self._device_executors.get(device.device_id)
+        if executor is None:
+            executor = EdgeModelExecutor(base_url=device.base_url)
+            self._device_executors[device.device_id] = executor
+        return executor
 
     def call(self, device_id: str, model_id: str, ctx: Context) -> InferenceResult:
-        local_model = EDGE_DEVICE_MODELS.get(device_id)
-        if local_model is None:
+        device = edge_devices().get(device_id)
+        if device is None:
             raise UnknownDeviceError(device_id)
-        return self._executor.execute(local_model, ctx)
+        return self._executor_for(device).execute(device.model_id, ctx)

@@ -8,7 +8,7 @@
 - ``wire_edge_agent``：三接口真机接线复用 agent.py，跑通一条端侧路由（端侧推理 + 星闪直连）
   与「无候选 → 上云兜底」控制流。
 
-真实端侧推理（Ollama qwen3:0.6b）+ 真实星闪组网由 ``smoke_edge_route.py`` 单独跑，不进 pytest。
+真实端侧推理（per-device 端点，见 ``edge_env.edge_devices``）+ 真实星闪组网由 ``smoke_edge_route.py`` 单独跑，不进 pytest。
 """
 
 from __future__ import annotations
@@ -90,6 +90,12 @@ def test_profile_executor_maps_profile_to_local_model_and_delegates():
 def test_profile_executor_exposes_bound_local_model():
     executor = EdgeProfileExecutor("device-strong", executor=_TaggedExecutor("e"))
     assert executor.local_model == EDGE_DEVICE_MODELS["device-strong"]
+
+
+def test_profile_executor_binds_device_base_url(monkeypatch):
+    monkeypatch.setenv("AGENTROUTER_EDGE_BASE_URL_STRONG", "http://10.5.6.7:9999/v1/")
+    executor = EdgeProfileExecutor("device-strong")  # 无注入 executor → 绑定该设备端点
+    assert executor._edge._ensure_client().base_url == "http://10.5.6.7:9999/v1"
 
 
 def test_profile_executor_raises_on_unknown_device():

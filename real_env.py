@@ -18,8 +18,8 @@ fallback / 锁 / 换机 / 上云 逻辑不改。
 - :data:`EDGE_DEVICE_PROFILES`：**router 画像 id ↔ 端侧设备** reconcile（M3-① 留的
   口子）。每台端侧设备「服务」一个 router 画像（device-weak/medium/strong 各服务
   弱/中/强档）：设备状态里 ``deployed_models`` 填该画像 id，供实例选择层按 router
-  输出的画像 id 匹配；实际执行按设备绑定的本地模型名降档跑（见
-  :data:`edge_env.EDGE_DEVICE_MODELS`，M3-① 三档统一降档到 ``qwen3:0.6b``）。
+  输出的画像 id 匹配；实际执行按该设备绑定的本地模型名跑（见
+  :func:`edge_env.edge_devices`，per-device ``base_url + model_id``）。
 - :func:`edge_device_state`：端侧设备「真实可执行状态」快照——星闪网络 + 服务的画像 +
   合理瞬态值占位（M3-④ 才换成真实心跳采集，此处不伪造达标）。
 - :class:`EdgeProfileExecutor`：端侧 reconcile 执行器——把 router 画像 id 映射回该设备
@@ -27,7 +27,8 @@ fallback / 锁 / 换机 / 上云 逻辑不改。
 - :func:`build_mesh_node` / :func:`build_edge_mesh` / :func:`wire_edge_agent`：把上面的
   状态/执行器装进 :class:`mesh_env.MeshNode`，并给出「本地设备三接口真机接线」。
 
-红线（诚实报告）：端侧推理**真实跑**本地模型（Ollama ``qwen3:0.6b``）；星闪直连走
+红线（诚实报告）：端侧推理**真实跑**本地模型（各设备 per-device 端点 + 模型，见
+:func:`edge_env.edge_devices`）；星闪直连走
 M3-② 组网控制流（发现 / 认证 / 直连 / 请求-响应交换）。M3-② 的
 :class:`mesh_env.InMemorySparkLinkRadio` 是**内存介质 mock 星闪硬件**（真射频 M3 后期
 接），但发现/认证/直连/交换的控制流真实执行、不造假成功；端侧瞬态值（内存/电量/温度/
@@ -40,7 +41,7 @@ from typing import Iterable
 
 from agent import Agent, DiscountFn, InstanceSelector
 from device_env import UnknownDeviceError
-from edge_env import EDGE_DEVICE_MODELS, EdgeModelExecutor
+from edge_env import EDGE_DEVICES, EdgeModelExecutor, edge_devices
 from interfaces import Context, DeviceState, InferenceResult, ModelExecutor, NetworkInfo
 from mesh_env import DEFAULT_MESH_PSK, InMemorySparkLinkRadio, MeshNode, SparkLinkMedium
 
@@ -48,13 +49,11 @@ from mesh_env import DEFAULT_MESH_PSK, InMemorySparkLinkRadio, MeshNode, SparkLi
 
 # device_id → 其服务的 router 画像 id（弱/中/强三档 reconciles 到端侧设备）。
 #
-# 复用 M1 的「设备 1:1 绑定画像」语义：M1 里 device-weak 部署画像
-# model:qwen2.5-7b:v1（device_env.DEVICE_MODELS，云 API 执行）；M3 里 device-weak 仍
-# 「服务」同一画像，但实际由本地小模型降档代理（EDGE_DEVICE_MODELS 绑定 qwen3:0.6b）。
+# 由 :data:`edge_env.EDGE_DEVICES` 派生（每台端侧设备的 ``profile_id``），单一数据源；
+# M1 里 device-weak 部署画像 model:qwen2.5-7b:v1（device_env.DEVICE_MODELS，云 API 执行），
+# M3 里 device-weak 仍「服务」同一画像，但实际由该设备的本地模型代理（edge_devices()）。
 EDGE_DEVICE_PROFILES: dict[str, str] = {
-    "device-weak": "model:qwen2.5-7b:v1",
-    "device-medium": "model:qwen2.5-32b:v1",
-    "device-strong": "model:deepseek-v4.1-flash:v1",
+    device.device_id: device.profile_id for device in EDGE_DEVICES.values()
 }
 
 # 每台端侧设备的瞬态值（合理占位，M3-④ 换成真实心跳采集；非伪造达标）。
@@ -121,19 +120,20 @@ class EdgeProfileExecutor:
     """端侧 reconcile 执行器：router 画像 id → 该设备绑定的本地模型 → 端侧真实推理。
 
     星闪直连请求里透传的是 router 首选画像 id（如 ``model:qwen2.5-7b:v1``）；本执行器
-    按设备绑定映射回本地模型名（``EDGE_DEVICE_MODELS[device_id]`` → ``qwen3:0.6b``），
-    再交 :class:`edge_env.EdgeModelExecutor` 真实跑本地推理（M3-①「降档代理」语义，与
-    ``edge_env.EdgeRemoteChannel`` 的「device_id 映射回模型」一致）。``executor`` 可注入
-    fake 供单测；None 时惰性构建真实本地客户端（真正要跑端侧推理才读端点）。
+    按设备绑定映射回本地模型名（``edge_devices()[device_id].model_id``），并绑定该设备的
+    端侧推理端点（``base_url``），再交 :class:`edge_env.EdgeModelExecutor` 真实跑本地推理
+    （与 ``edge_env.EdgeRemoteChannel`` 的「device_id 映射回模型」一致）。``executor`` 可
+    注入 fake 供单测；None 时惰性构建绑定该设备端点的真实本地客户端（真正要跑端侧推理
+    才读端点）。
     """
 
     def __init__(self, device_id: str, executor: ModelExecutor | None = None) -> None:
-        local_model = EDGE_DEVICE_MODELS.get(device_id)
-        if local_model is None:
+        device = edge_devices().get(device_id)
+        if device is None:
             raise UnknownDeviceError(device_id)
         self._device_id = device_id
-        self._local_model = local_model
-        self._edge = executor if executor is not None else EdgeModelExecutor()
+        self._local_model = device.model_id
+        self._edge = executor if executor is not None else EdgeModelExecutor(base_url=device.base_url)
 
     @property
     def device_id(self) -> str:
@@ -145,7 +145,7 @@ class EdgeProfileExecutor:
         return self._local_model
 
     def execute(self, model_id: str, ctx: Context) -> InferenceResult:
-        # model_id 是 router 首选画像 id；端侧以 device→本地模型绑定为准（降档代理）。
+        # model_id 是 router 首选画像 id；端侧以 device→本地模型绑定为准。
         return self._edge.execute(self._local_model, ctx)
 
 
