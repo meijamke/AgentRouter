@@ -155,8 +155,21 @@ def test_load_swebench_fields_raises_on_execution_error(monkeypatch: pytest.Monk
 # ---------------------------------------------------------------- 分派
 
 
-def test_materialize_fields_unavailable_for_later_tickets():
-    # ⑧c 已把 pinchbench 注册进 LOADERS；仅 bfcl（⑧b）仍留 unavailable。
+def test_materialize_fields_bfcl_registered():
+    # ⑧b 已把 bfcl 注册进 LOADERS（真实 loader 是 materialize_bfcl.load_bfcl_fields）。
+    from materialize_bfcl import load_bfcl_fields
+
+    assert LOADERS["bfcl"] is load_bfcl_fields
+
+
+def test_materialize_fields_dispatches_bfcl(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(LOADERS, "bfcl", _fake_loader)
+    assert materialize_fields("bfcl", ["x"]) == {"x": {"repo": "x/y", "base_commit": "b" * 40}}
+
+
+def test_materialize_fields_unavailable_when_loader_missing(monkeypatch: pytest.MonkeyPatch):
+    # 三套执行型 loader 均已注册；模拟未来某 benchmark 的 loader 缺失仍如实报 unavailable。
+    monkeypatch.delitem(LOADERS, "bfcl")
     with pytest.raises(MaterializeUnavailable, match="尚未实现"):
         materialize_fields("bfcl", ["x"])
 
@@ -218,6 +231,22 @@ def test_output_file_for_env_and_default(monkeypatch: pytest.MonkeyPatch, tmp_pa
     # --out 显式参数覆盖环境变量。
     f2 = tmp_path / "arg.jsonl"
     assert output_file_for("swebench", str(f2)) == f2
+
+
+def test_output_paths_unified_across_loaders(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """三套 loader 默认落盘目录/en var 一致（item 2 代码侧）。"""
+    from materialize_bfcl import default_output_path as bfcl_default
+    from materialize_pinchbench import default_output_path as pinch_default
+
+    monkeypatch.delenv(OUT_ENV, raising=False)
+    assert output_file_for("bfcl", None) == _DEFAULT_OUT_DIR / "bfcl.jsonl"
+    assert bfcl_default() == _DEFAULT_OUT_DIR / "bfcl.jsonl"
+    assert pinch_default() == _DEFAULT_OUT_DIR / "pinchbench.jsonl"
+
+    d = tmp_path / "outdir"
+    monkeypatch.setenv(OUT_ENV, str(d))
+    assert bfcl_default() == d / "bfcl.jsonl"
+    assert pinch_default() == d / "pinchbench.jsonl"
 
 
 # ---------------------------------------------------------------- 编排（注入 fake loader）
@@ -307,7 +336,8 @@ def test_materialize_benchmark_loader_failure_reported(
 
 
 def test_materialize_benchmark_unavailable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    # bfcl 无 loader（⑧b 补），如实记 unavailable，不视为失败、不落盘。
+    # 模拟某执行型 benchmark 的 loader 未注册：如实记 unavailable，不视为失败、不落盘。
+    monkeypatch.delitem(LOADERS, "bfcl")
     out = tmp_path / "bfcl.jsonl"
     r = materialize_benchmark("bfcl", [_row("bfcl", "a", 1)], limit=None, out_path=out)
     assert r.unavailable != "" and r.failed == ""
@@ -365,7 +395,8 @@ def test_main_returns_1_on_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
 
 def test_main_all_runs_each_independently(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setitem(LOADERS, "swebench", _fake_loader)
-    monkeypatch.setitem(LOADERS, "pinchbench", _fake_loader)  # ⑧c 已注册；bfcl 保持未实现
+    monkeypatch.setitem(LOADERS, "bfcl", _fake_loader)  # ⑧b 已注册
+    monkeypatch.setitem(LOADERS, "pinchbench", _fake_loader)  # ⑧c 已注册
     monkeypatch.setattr(
         materialize_exec,
         "iter_question_bank",
@@ -373,9 +404,7 @@ def test_main_all_runs_each_independently(monkeypatch: pytest.MonkeyPatch, tmp_p
     )
     outdir = tmp_path / "outdir"
     rc = materialize_exec._main(["--benchmark", "all", "--limit", "1", "--out", str(outdir)])
-    assert rc == 0  # 未实现不算失败
-    assert (outdir / "swebench.jsonl").is_file()
-    assert len((outdir / "swebench.jsonl").read_text(encoding="utf-8").splitlines()) == 1
-    assert (outdir / "pinchbench.jsonl").is_file()
-    assert len((outdir / "pinchbench.jsonl").read_text(encoding="utf-8").splitlines()) == 1
-    assert not (outdir / "bfcl.jsonl").exists()
+    assert rc == 0  # 三套 loader 各自成功
+    for expected in ("swebench.jsonl", "bfcl.jsonl", "pinchbench.jsonl"):
+        assert (outdir / expected).is_file()
+        assert len((outdir / expected).read_text(encoding="utf-8").splitlines()) == 1
