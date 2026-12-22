@@ -16,8 +16,8 @@
 统一 JSONL schema（一行一条，字段 = question_bank 原始行 + 各 benchmark 专属字段）：
 
     swebench:  + ``repo`` / ``base_commit`` / ``FAIL_TO_PASS`` / ``PASS_TO_PASS`` / ``test_patch``
-    bfcl:      + ``ground_truth`` / ``initial_config``（M3-⑧b 补）
-    pinchbench:+ ``grade_score`` / ``grading_type``（M3-⑧c 补）
+    bfcl:      + ``function`` / ``question`` / ``initial_config`` / ``involved_classes`` / ``ground_truth``
+    pinchbench:+ ``grade_score`` / ``grading_type``
 
 其中 swebench 的字段名对齐 :meth:`execution_agent.SwebenchInstance.from_row` 的消费口径
 （判分器按这些字段就绪判 ``correct=None``，本模块不改判分）。
@@ -52,7 +52,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from common import MATERIALIZE_OUT_ENV, materialize_out_path
 from execution_agent import ExecutionError, SwebenchInstance, materialize_swebench_instances
+from materialize_bfcl import load_bfcl_fields
 from materialize_pinchbench import load_pinchbench_fields
 from ood_eval import EXECUTION_BENCHMARKS
 from twinrouterbench.loader import iter_question_bank
@@ -60,7 +62,7 @@ from twinrouterbench.loader import iter_question_bank
 # ---------------------------------------------------------------- 常量与环境变量
 
 # 输出 JSONL 路径环境变量（单 benchmark 视为文件；``--benchmark all`` 视为目录）。
-OUT_ENV = "AGENTROUTER_MATERIALIZE_OUT"
+OUT_ENV = MATERIALIZE_OUT_ENV
 # swebench 数据源环境变量。
 DATASET_ENV = "AGENTROUTER_SWEBENCH_DATASET"
 SPLIT_ENV = "AGENTROUTER_SWEBENCH_SPLIT"
@@ -68,7 +70,7 @@ SPLIT_ENV = "AGENTROUTER_SWEBENCH_SPLIT"
 DEFAULT_SWEBENCH_DATASET = "princeton-nlp/SWE-bench_Verified"
 DEFAULT_SWEBENCH_SPLIT = "test"
 
-# 默认落在仓库外缓存目录（同 twinrouterbench 惯例）。
+# 默认落在仓库外缓存目录（同 twinrouterbench 惯例）；与 common.materialize_out_path 的默认目录一致。
 _DEFAULT_OUT_DIR = Path.home() / ".cache" / "agentrouter" / "materialize"
 
 
@@ -77,7 +79,7 @@ class MaterializeError(RuntimeError):
 
 
 class MaterializeUnavailable(MaterializeError):
-    """该 benchmark 的 loader 尚未实现（⑧b bfcl），如实记缺失、不伪造。"""
+    """该 benchmark 的 loader 尚未实现（未来新增执行型 benchmark 时），如实记缺失、不伪造。"""
 
 
 # ---------------------------------------------------------------- 统一 schema
@@ -141,9 +143,10 @@ def load_swebench_fields(
 
 
 # benchmark -> loader：函数(instance_ids, opts) -> {instance_id: 字段 dict}。
-# ⑧b（bfcl）把 loader 注册进来即可（⑧c pinchbench 已注册），不动编排/schema/续跑层。
+# swebench / bfcl（⑧b）/ pinchbench（⑧c）三套 loader 均已注册，不动编排/schema/续跑层。
 LOADERS: dict[str, Callable[[Sequence[str], Mapping[str, Any] | None], dict[str, dict[str, Any]]]] = {
     "swebench": load_swebench_fields,
+    "bfcl": load_bfcl_fields,
     "pinchbench": load_pinchbench_fields,
 }
 
@@ -155,14 +158,14 @@ def materialize_fields(
 ) -> dict[str, dict[str, Any]]:
     """按 benchmark 分派到对应 loader，返回 ``{instance_id: materialized 字段 dict}``。
 
-    未实现的执行型 benchmark（bfcl，⑧b）抛 :class:`MaterializeUnavailable`。
+    执行型 benchmark（swebench / bfcl / pinchbench）的 loader 缺依赖/缺数据时由各自 loader
+    抛 :class:`MaterializeError` 子类；loader 尚未实现时抛 :class:`MaterializeUnavailable`。
     """
     loader = LOADERS.get(benchmark)
     if loader is None:
         if benchmark in EXECUTION_BENCHMARKS:
             raise MaterializeUnavailable(
                 f"benchmark {benchmark!r} 的 materialize loader 尚未实现"
-                "（bfcl 由 M3-⑧b 补，见 docs/M3缺口审视报告与工单拆分.md §4.4）"
             )
         raise ValueError(f"未知 benchmark：{benchmark!r}；可选 {EXECUTION_BENCHMARKS}")
     return loader(instance_ids, opts)
@@ -314,15 +317,9 @@ def output_file_for(benchmark: str, args_out: str | None) -> Path:
 
     显式 ``args_out`` 或环境变量 ``AGENTROUTER_MATERIALIZE_OUT`` 存在时：带 ``.jsonl``/
     ``.json`` 后缀视为文件，否则视为目录（``all`` 模式下每 benchmark 一个
-    ``<benchmark>.jsonl``）。否则落默认缓存目录。
+    ``<benchmark>.jsonl``）。否则落默认缓存目录（统一约定见 :func:`common.materialize_out_path`）。
     """
-    override = args_out or os.environ.get(OUT_ENV)
-    if override:
-        p = Path(override).expanduser()
-        if p.suffix in (".jsonl", ".json"):
-            return p
-        return p / f"{benchmark}.jsonl"
-    return _DEFAULT_OUT_DIR / f"{benchmark}.jsonl"
+    return materialize_out_path(benchmark, args_out)
 
 
 # ---------------------------------------------------------------- CLI

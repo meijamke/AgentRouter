@@ -25,6 +25,7 @@ from materialize_bfcl import (
     BfclGroundTruthMissing,
     BfclMaterializer,
     extract_bfcl_category,
+    load_bfcl_fields,
     materialize_bfcl_records,
     write_jsonl,
 )
@@ -189,6 +190,74 @@ def test_materialize_caches_category_loads():
     mat.materialize(_record("live_simple_0"))  # 第二次不重复加载
     assert calls.count("entry:live_simple") == 1
     assert calls.count("gt:live_simple") == 1
+
+
+# ---------------------------------------------------------------- fields_for（⑧a 纯字段 dict）
+
+def test_fields_for_single_turn_only_materialized_fields():
+    mat = _mat(
+        {"live_simple": [_fake_entry("live_simple_0")]},
+        {"live_simple": [_fake_gt("live_simple_0", [{"get_weather": {"day": ["x"]}}])]},
+    )
+    assert mat.fields_for("live_simple_0") == {
+        "function": [{"name": "get_weather"}],
+        "question": [[{"role": "user", "content": "q0"}]],
+        "initial_config": {},
+        "involved_classes": [],
+        "ground_truth": [{"get_weather": {"day": ["x"]}}],
+    }
+
+
+def test_fields_for_multi_turn_preserves_config():
+    mat = _mat(
+        {"multi_turn_base": [_fake_entry("multi_turn_base_1", turns=3, involved=["VehicleControlAPI"])]},
+        {"multi_turn_base": [_fake_gt("multi_turn_base_1", [["cd()"], ["ls()"], ["rm()"]])]},
+    )
+    fields = mat.fields_for("multi_turn_base_1")
+    assert set(fields) == {"function", "question", "initial_config", "involved_classes", "ground_truth"}
+    assert fields["initial_config"] == {"VehicleControlAPI": {"seed": 1}}
+    assert fields["involved_classes"] == ["VehicleControlAPI"]
+
+
+def test_fields_for_missing_entry_raises():
+    mat = _mat({"live_simple": [_fake_entry("live_simple_0")]}, {})
+    with pytest.raises(BfclEntryMissing):
+        mat.fields_for("live_simple_999")
+
+
+# ---------------------------------------------------------------- load_bfcl_fields（⑧a LOADERS 签名）
+
+def test_load_bfcl_fields_signature():
+    ld, lg = _fake_loaders(
+        {
+            "live_simple": [_fake_entry("live_simple_0"), _fake_entry("live_simple_1")],
+        },
+        {
+            "live_simple": [
+                _fake_gt("live_simple_0", [{"f": {"p": ["v"]}}]),
+                _fake_gt("live_simple_1", [{"g": {"p": ["w"]}}]),
+            ],
+        },
+    )
+    fields = load_bfcl_fields(
+        ["live_simple_0", "live_simple_1"],
+        opts={"load_dataset_entry": ld, "load_ground_truth_entry": lg},
+    )
+    assert set(fields) == {"live_simple_0", "live_simple_1"}
+    assert set(fields["live_simple_0"]) == {
+        "function", "question", "initial_config", "involved_classes", "ground_truth",
+    }
+    assert fields["live_simple_0"]["ground_truth"] == [{"f": {"p": ["v"]}}]
+    assert fields["live_simple_1"]["ground_truth"] == [{"g": {"p": ["w"]}}]
+
+
+def test_load_bfcl_fields_raises_on_missing_ground_truth():
+    ld, lg = _fake_loaders(
+        {"live_simple": [_fake_entry("live_simple_0")]},
+        {},  # 非 irrelevance 类别缺 ground_truth → 如实抛缺失
+    )
+    with pytest.raises(BfclGroundTruthMissing):
+        load_bfcl_fields(["live_simple_0"], opts={"load_dataset_entry": ld, "load_ground_truth_entry": lg})
 
 
 # ---------------------------------------------------------------- 批量 + 落盘

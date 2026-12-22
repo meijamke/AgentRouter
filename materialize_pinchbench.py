@@ -28,27 +28,25 @@ M3-⑧a ``materialize_exec.LOADERS`` 的 loader 签名（``(instance_ids, opts) 
 
 - ``AGENTROUTER_PINCHBENCH_SKILL_DIR``：PinchBench skill 目录（含 ``tasks/<instance_id>.md``）;
 - ``AGENTROUTER_PINCHBENCH_GRADE_SCORES``：参考评分 JSON 文件（``{task_id: grade_score}``）;
-- ``AGENTROUTER_MATERIALIZE_DIR``：独立批量入口的默认输出目录。
+- ``AGENTROUTER_MATERIALIZE_OUT``：独立批量入口的默认输出路径（与 materialize_exec 统一）。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from common import default_cache_path
+from common import default_cache_path, materialize_out_path
 
 # ---------------------------------------------------------------- 环境变量与默认路径
 
 SKILL_DIR_ENV = "AGENTROUTER_PINCHBENCH_SKILL_DIR"
 GRADE_SCORES_ENV = "AGENTROUTER_PINCHBENCH_GRADE_SCORES"
-OUT_DIR_ENV = "AGENTROUTER_MATERIALIZE_DIR"
 
 # 官方 grader 阈值口径（与 execution_agent.PINCHBENCH_THRESHOLDS 一致，本模块只做数据不判分）。
 VALID_GRADING_TYPES: frozenset[str] = frozenset({"automated", "llm_judge", "hybrid"})
@@ -65,11 +63,9 @@ def default_grade_scores_path() -> Path:
 
 
 def default_output_path() -> Path:
-    """pinchbench materialize JSONL 缺省路径（``AGENTROUTER_MATERIALIZE_DIR`` 或仓库外缓存）。"""
-    base = os.environ.get(OUT_DIR_ENV)
-    if base:
-        return Path(base).expanduser() / "pinchbench.jsonl"
-    return Path.home() / ".cache" / "agentrouter" / "materialized" / "pinchbench.jsonl"
+    """pinchbench materialize JSONL 缺省路径（与 materialize_exec 统一：``AGENTROUTER_MATERIALIZE_OUT``
+    或 ``~/.cache/agentrouter/materialize/pinchbench.jsonl``，仓库外，不进 git）。"""
+    return materialize_out_path("pinchbench")
 
 
 # ---------------------------------------------------------------- 异常（诚实区分缺数据/缺源）

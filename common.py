@@ -23,3 +23,24 @@ def default_cache_path(env_var: str, filename: str) -> Path:
     if override:
         return Path(override).expanduser()
     return Path.home() / ".cache" / "agentrouter" / filename
+
+
+# materialize 输出 JSONL 的统一环境变量与默认目录（materialize_exec / materialize_bfcl /
+# materialize_pinchbench 三套 loader 共用，避免目录名/环境变量漂移）。
+MATERIALIZE_OUT_ENV = "AGENTROUTER_MATERIALIZE_OUT"
+
+
+def materialize_out_path(benchmark: str, override: str | None = None) -> Path:
+    """materialize 输出 JSONL 路径（三套 loader 统一约定）。
+
+    显式 ``override`` 或环境变量 ``AGENTROUTER_MATERIALIZE_OUT`` 存在时：带 ``.jsonl``/
+    ``.json`` 后缀视为文件，否则视为目录（``<benchmark>.jsonl``，``all`` 模式下每
+    benchmark 一个文件）。否则落默认缓存目录 ``~/.cache/agentrouter/materialize/``。
+    """
+    value = override or os.environ.get(MATERIALIZE_OUT_ENV)
+    if value:
+        p = Path(value).expanduser()
+        if p.suffix in (".jsonl", ".json"):
+            return p
+        return p / f"{benchmark}.jsonl"
+    return Path.home() / ".cache" / "agentrouter" / "materialize" / f"{benchmark}.jsonl"

@@ -20,10 +20,13 @@
 
 **与 M3-⑧a 编排的契约**：
 
-本模块只负责「源 → 统一 record dict」：:meth:`BfclMaterializer.materialize` 接收一条
-question_bank bfcl 记录，返回合并了 materialized 字段的 dict（保留原始字段），或对缺
-依赖/缺数据抛出上述具体异常。M3-⑧a 的 ``materialize_exec`` 编排按 ``benchmark`` 分派到
-本 loader，把返回 dict 写入统一 JSONL（断点续跑、限流、全 632 条编排都在 ⑧a 侧，不在
+本模块只负责「源 → 统一 record dict」：:meth:`BfclMaterializer.fields_for` 返回一条记录
+的 5 个 materialized 字段（``function``/``question``/``initial_config``/``involved_classes``/
+``ground_truth``，纯字段 dict），:meth:`BfclMaterializer.materialize` 把它合并回一条
+question_bank bfcl 记录（保留原始字段），:func:`load_bfcl_fields` 则接成
+``materialize_exec.LOADERS`` 的 loader 签名（``(instance_ids, opts) -> {iid: 字段 dict}``）。
+三者在缺依赖/缺数据时抛上述具体异常。M3-⑧a 的 ``materialize_exec`` 编排按 ``benchmark``
+分派到本 loader，把返回 dict 写入统一 JSONL（断点续跑、限流、全 632 条编排都在 ⑧a 侧，不在
 本模块）。为便于 ⑧b 独立验收，本模块附带 ``python -m materialize_bfcl`` 的 bfcl 批量
 入口（只 materialize bfcl，落 JSONL）。
 
@@ -35,11 +38,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+from common import materialize_out_path
 
 # ---------------------------------------------------------------- 异常（诚实区分缺依赖/缺数据）
 
@@ -132,39 +136,73 @@ class BfclMaterializer:
         """合并 bfcl entry + ground_truth 到一条 question_bank 记录，返回统一 record dict。
 
         保留原始字段（``id`` / ``instance_id`` / ``messages`` / ``target_tier`` 等），
-        新增 ``function`` / ``question`` / ``initial_config`` / ``involved_classes`` /
-        ``ground_truth``。缺依赖/缺数据抛对应 :class:`MaterializeError` 子类，绝不伪造。
+        新增 :meth:`fields_for` 的 5 个 materialized 字段。缺依赖/缺数据抛对应
+        :class:`MaterializeError` 子类，绝不伪造。
         """
         instance_id = record.get("instance_id")
         if not instance_id:
             raise BfclEntryMissing("question_bank 行缺 instance_id，无法定位 bfcl entry")
-        instance_id = str(instance_id)
-        category = extract_bfcl_category(instance_id)
+        merged = dict(record)
+        merged.update(self.fields_for(str(instance_id)))
+        return merged
 
-        entry = self._entries_for(category).get(instance_id)
+    def fields_for(self, instance_id: str) -> dict[str, Any]:
+        """返回一条记录的 5 个 materialized 字段（纯字段 dict，不含 question_bank 原始字段）。
+
+        返回 ``{"function", "question", "initial_config", "involved_classes", "ground_truth"}``，
+        对齐 :data:`edge_exec_probe.required_materialized_fields("bfcl")` 的
+        ``ground_truth`` + ``initial_config`` 与判分消费的其余字段。缺依赖/缺数据抛对应
+        :class:`MaterializeError` 子类，绝不伪造。
+        """
+        iid = str(instance_id)
+        if not iid:
+            raise BfclEntryMissing("缺 instance_id，无法定位 bfcl entry")
+        category = extract_bfcl_category(iid)
+
+        entry = self._entries_for(category).get(iid)
         if entry is None:
             raise BfclEntryMissing(
-                f"bfcl-eval 无 entry：{instance_id!r}（category={category}）"
+                f"bfcl-eval 无 entry：{iid!r}（category={category}）"
             )
 
         if category in IRRELEVANCE_CATEGORIES:
             # 官方 irrelevance 无 ground_truth 文件：语义为「不调任何函数」，编码为单轮空。
             ground_truth: list[list[str]] = [[]]
         else:
-            gt = self._ground_truth_for(category).get(instance_id)
+            gt = self._ground_truth_for(category).get(iid)
             if gt is None or "ground_truth" not in gt:
                 raise BfclGroundTruthMissing(
-                    f"bfcl-eval 无 ground_truth：{instance_id!r}（category={category}）"
+                    f"bfcl-eval 无 ground_truth：{iid!r}（category={category}）"
                 )
             ground_truth = gt["ground_truth"]
 
-        merged = dict(record)
-        merged["function"] = entry["function"]
-        merged["question"] = entry["question"]
-        merged["initial_config"] = entry.get("initial_config", {})
-        merged["involved_classes"] = entry.get("involved_classes", [])
-        merged["ground_truth"] = ground_truth
-        return merged
+        return {
+            "function": entry["function"],
+            "question": entry["question"],
+            "initial_config": entry.get("initial_config", {}),
+            "involved_classes": entry.get("involved_classes", []),
+            "ground_truth": ground_truth,
+        }
+
+
+# ---------------------------------------------------------------- M3-⑧a loader 签名
+
+def load_bfcl_fields(
+    instance_ids: Sequence[str],
+    opts: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """M3-⑧a ``materialize_exec.LOADERS`` 的 loader：``(instance_ids, opts) -> {iid: 字段 dict}``。
+
+    ``opts`` 可带 ``load_dataset_entry`` / ``load_ground_truth_entry`` 注入（单测用），缺省走
+    bfcl-eval 惰性导入。任一条缺 entry/缺 ground_truth 时抛对应 :class:`MaterializeError`
+    子类（由 ⑧a 记 failed，续跑补跑），绝不伪造。
+    """
+    opts = opts or {}
+    mat = BfclMaterializer(
+        load_dataset_entry=opts.get("load_dataset_entry"),
+        load_ground_truth_entry=opts.get("load_ground_truth_entry"),
+    )
+    return {str(iid): mat.fields_for(iid) for iid in instance_ids}
 
 
 # ---------------------------------------------------------------- 批量 + 报告
@@ -217,17 +255,10 @@ def write_jsonl(path: Path | str, records: Sequence[Mapping[str, Any]]) -> None:
 
 # ---------------------------------------------------------------- CLI（bfcl 独立批量入口）
 
-
-OUT_DIR_ENV = "AGENTROUTER_MATERIALIZE_DIR"
-
-
 def default_output_path() -> Path:
-    """bfcl materialize JSONL 缺省路径：``AGENTROUTER_MATERIALIZE_DIR/bfcl.jsonl`` 或
-    ``~/.cache/agentrouter/materialized/bfcl.jsonl``（仓库外，不进 git）。"""
-    base = os.environ.get(OUT_DIR_ENV)
-    if base:
-        return Path(base).expanduser() / "bfcl.jsonl"
-    return Path.home() / ".cache" / "agentrouter" / "materialized" / "bfcl.jsonl"
+    """bfcl materialize JSONL 缺省路径（与 materialize_exec 统一：``AGENTROUTER_MATERIALIZE_OUT``
+    或 ``~/.cache/agentrouter/materialize/bfcl.jsonl``，仓库外，不进 git）。"""
+    return materialize_out_path("bfcl")
 
 
 def _load_bfcl_records(data_dir: str | None) -> list[dict[str, Any]]:
