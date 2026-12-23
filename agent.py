@@ -26,6 +26,10 @@
   不验「设备选择/跨设备」语义（M3 真机才验）；
 - **锁 = 占用标记 + 租约超时**（纯逻辑，用 registry 的 busy 标记抽象）：``DeviceRegistry``
   只读，选择层在本地维护 ``device_id → 租约到期时刻``；超时自动释放；
+- **路由链安全（红线 8）**：注入 ``capabilities``（``device_id → DeviceCapability``，设备只接
+  允许的档位 + 任务类型）与 ``query_guard``（:class:`route_security.RoutingGuard`，query 输入
+  校验 + 额度）；默认均未注入 → 全放行，行为等同 M1 现状。query 被守卫拒绝时抛
+  :class:`route_security.QueryRejected`，不外发到任何设备；
 - **复合实例（工单 M3.5-②）**：注入 ``profiles``（``model_id → ModelProfile``）后，
   ``select()`` 对复合画像（``kind == "composite"``）返回一组设备——proposer 各占一台 +
   aggregator 占一台，整组全部可用且空闲才命中；选中时对整组加锁，调用失败整组标记
@@ -57,6 +61,7 @@ from interfaces import (
     ModelExecutor,
     RemoteChannel,
 )
+from route_security import DeviceCapability, QueryRejected, RoutingGuard
 from schema import ModelProfile
 
 # ------------------------------------------------------------------ 默认阈值/折扣
@@ -183,6 +188,10 @@ class InstanceSelector:
 
     ``DeviceRegistry`` 只读；锁/失败状态都记在本地，不写回 registry（M3 真机才有
     共享锁/KV，此处用 busy 标记抽象）。
+
+    红线 8 安全（设备能力隔离）：注入 ``capabilities``（``device_id → DeviceCapability``）
+    后，候选设备在可用性过滤阶段还会按「该设备允许的档位 + 任务类型」过滤——设备只接
+    允许范围内的路由请求，超出即隔离。默认 ``capabilities=None`` → 全放行，等同 M1 现状。
     """
 
     def __init__(
@@ -191,6 +200,7 @@ class InstanceSelector:
         *,
         discount: DiscountFn | None = None,
         profiles: Mapping[str, ModelProfile] | None = None,
+        capabilities: Mapping[str, DeviceCapability] | None = None,
         min_memory_gb: float = DEFAULT_MIN_MEMORY_GB,
         min_battery_pct: float = DEFAULT_MIN_BATTERY_PCT,
         max_temperature_c: float = DEFAULT_MAX_TEMPERATURE_C,
@@ -202,6 +212,9 @@ class InstanceSelector:
         self._discount = discount if discount is not None else _default_discount
         self._profiles: Mapping[str, ModelProfile] = (
             profiles if profiles is not None else {}
+        )
+        self._capabilities: Mapping[str, DeviceCapability] = (
+            capabilities if capabilities is not None else {}
         )
         self._min_memory_gb = min_memory_gb
         self._min_battery_pct = min_battery_pct
@@ -233,7 +246,11 @@ class InstanceSelector:
     # ------------------------------------------------------------ 选择
 
     def select(
-        self, ranked_model_ids: Sequence[str], ctx: Context | None = None
+        self,
+        ranked_model_ids: Sequence[str],
+        ctx: Context | None = None,
+        *,
+        task_mode: str | None = None,
     ) -> Selection:
         """按画像 id 排序选一个可用实例；本地候选都不满足 → 上云。
 
@@ -241,26 +258,30 @@ class InstanceSelector:
         选一组设备（proposer 各一台 + aggregator 一台），整组可用且空闲才命中。
 
         ``ctx`` 在 M1 不参与选择，保留给 M3 上下文相关选择（如按上下文大小估时延）。
+        ``task_mode`` 为本次请求的任务类型（``context_encoder`` 的 single/multi/tool），
+        注入 ``capabilities`` 后用于设备能力隔离；``None`` 表示不按任务类型过滤。
         """
         now = self._clock()
         for model_id in ranked_model_ids:
             profile = self._profiles.get(model_id)
             if profile is not None and profile.is_composite:
-                selection = self._select_composite(model_id, profile, now)
+                selection = self._select_composite(model_id, profile, now, task_mode)
                 if selection is not None:
                     return selection
                 continue  # 本复合画像无成组可用设备 → 试下一个画像
-            for device in self._available_candidates(model_id, now):
+            for device in self._available_candidates(model_id, now, task_mode):
                 self._locks[device.device_id] = now + self._lease_seconds
                 return Selection(model_id=model_id, device_id=device.device_id)
         return Selection.cloud()
 
-    def _available_candidates(self, model_id: str, now: float) -> list[DeviceState]:
+    def _available_candidates(
+        self, model_id: str, now: float, task_mode: str | None = None
+    ) -> list[DeviceState]:
         """部署了 ``model_id`` 且通过可用性过滤的候选，按折扣 d 降序排。"""
         deployed = [
             d for d in self._registry.query() if model_id in d.deployed_models
         ]
-        candidates = [d for d in deployed if self._is_available(d, model_id, now)]
+        candidates = [d for d in deployed if self._is_available(d, model_id, now, task_mode)]
         # 折扣 d 降序；并列按 device_id 稳定排序（网络时延 tiebreak 归 M3）。
         candidates.sort(
             key=lambda d: (-self._discount(d.device_id, model_id), d.device_id)
@@ -268,7 +289,11 @@ class InstanceSelector:
         return candidates
 
     def _select_composite(
-        self, model_id: str, profile: ModelProfile, now: float
+        self,
+        model_id: str,
+        profile: ModelProfile,
+        now: float,
+        task_mode: str | None = None,
     ) -> Selection | None:
         """复合画像 → 复合实例：proposer 各占一台 + aggregator 占一台，全可用 + 全空闲。
 
@@ -283,7 +308,7 @@ class InstanceSelector:
         ] + [("aggregator", profile.aggregator)]
         candidates: list[list[DeviceState]] = []
         for _, role_model_id in roles:
-            role_candidates = self._available_candidates(role_model_id, now)
+            role_candidates = self._available_candidates(role_model_id, now, task_mode)
             if not role_candidates:
                 return None
             candidates.append(role_candidates)
@@ -333,9 +358,11 @@ class InstanceSelector:
 
         return assigned if backtrack(0) else None
 
-    def _is_available(self, device: DeviceState, model_id: str, now: float) -> bool:
+    def _is_available(
+        self, device: DeviceState, model_id: str, now: float, task_mode: str | None = None
+    ) -> bool:
         """可用性过滤：在线 + 内存足够 + 电量足够 + 温度不超 + 负载不高 +
-        模型不 busy + 未被本层锁占用 + 本回合未被标记失败。"""
+        模型不 busy + 未被本层锁占用 + 本回合未被标记失败 + 设备能力隔离（红线 8）。"""
         return (
             device.online
             and device.memory_available_gb >= self._min_memory_gb
@@ -345,7 +372,25 @@ class InstanceSelector:
             and not device.model_busy.get(model_id, False)
             and not self._is_locked(device.device_id, now)
             and device.device_id not in self._failed
+            and self._capability_allows(device.device_id, model_id, task_mode)
         )
+
+    def _capability_allows(
+        self, device_id: str, model_id: str, task_mode: str | None
+    ) -> bool:
+        """设备能力隔离（红线 8）：设备只接允许的档位 + 任务类型；未声明 → 全放行。
+
+        档位取 ``model_id`` 对应画像的 ``tier``（画像未注入时 ``None``，不按档位过滤）；
+        任务类型取 ``task_mode``（``None`` 不按任务类型过滤）。
+        """
+        if not self._capabilities:
+            return True
+        capability = self._capabilities.get(device_id)
+        if capability is None:
+            return True
+        profile = self._profiles.get(model_id)
+        tier = profile.tier if profile is not None else None
+        return capability.allows(tier=tier, mode=task_mode)
 
     def _is_locked(self, device_id: str, now: float) -> bool:
         """是否仍在本层锁的租约内（租约到期自动释放）。"""
@@ -368,6 +413,9 @@ class Agent:
         from device_env import StaticDeviceRegistry, CloudModelExecutor, CloudRemoteChannel
         selector = InstanceSelector(StaticDeviceRegistry())
         agent = Agent(selector, CloudRemoteChannel(), CloudModelExecutor())
+
+    红线 8 安全：可选注入 ``query_guard``（:class:`route_security.RoutingGuard`，query
+    输入校验+额度，见 :meth:`run`）与 ``task_mode``（透传实例选择层的设备能力隔离）。
     """
 
     def __init__(
@@ -375,13 +423,20 @@ class Agent:
         selector: InstanceSelector,
         channel: RemoteChannel,
         executor: ModelExecutor,
+        *,
+        query_guard: RoutingGuard | None = None,
     ) -> None:
         self._selector = selector
         self._channel = channel
         self._executor = executor
+        self._query_guard = query_guard
 
     def run(
-        self, ranked_model_ids: Sequence[str], ctx: Context
+        self,
+        ranked_model_ids: Sequence[str],
+        ctx: Context,
+        *,
+        task_mode: str | None = None,
     ) -> tuple[Selection, InferenceResult]:
         """按画像 id 排序执行推理；执行失败换机，本地候选耗尽 → 上云问询。
 
@@ -397,12 +452,20 @@ class Agent:
         返回 ``(selection, (output, latency_ms))``：``selection`` 是**实际执行**的最终
         选择（换机/上云兜底后），``output`` / ``latency_ms`` 是该选择的推理结果。
         上层据此回填「选中模型/设备/is_cloud」，避免先预选再重选造成的错标（C1/M4）。
+
+        红线 8 安全：注入 ``query_guard`` 时，先校验 ``ctx``，拒绝 → 抛
+        :class:`route_security.QueryRejected`（不外发任何设备）；``task_mode`` 透传给
+        实例选择层做设备能力隔离（``None`` 不按任务类型过滤）。二者默认关闭，等同 M1。
         """
         if not ranked_model_ids:
             raise ValueError("ranked_model_ids 不能为空")
+        if self._query_guard is not None:
+            verdict = self._query_guard.check(ctx)
+            if not verdict.allowed:
+                raise QueryRejected(verdict.reason)
 
         self._selector.reset()
-        selection = self._selector.select(ranked_model_ids, ctx)
+        selection = self._selector.select(ranked_model_ids, ctx, task_mode=task_mode)
         while not selection.is_cloud:
             try:
                 if selection.is_composite:
@@ -417,7 +480,7 @@ class Agent:
                 # 标记失败，回下一个候选。编程缺陷（ValueError/TypeError 等）不在此列，
                 # 原样上抛，避免被吞成死循环换机。
                 self._selector.mark_instance_failed(selection)
-                selection = self._selector.select(ranked_model_ids, ctx)
+                selection = self._selector.select(ranked_model_ids, ctx, task_mode=task_mode)
                 continue
             self._selector.release_instance(selection)
             return selection, result

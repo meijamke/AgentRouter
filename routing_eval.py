@@ -44,6 +44,7 @@ from context_encoder import ContextFeatures
 from device_env import CloudModelExecutor, CloudRemoteChannel, StaticDeviceRegistry
 from interfaces import ModelExecutor, RemoteChannel
 from router import COMPOSITE_LAMBDA_DEFAULT, LAMBDA_DEFAULT, ScoreNet
+from route_security import RoutingGuard
 from scoring_pipeline import normalize_messages
 
 _logger = logging.getLogger(__name__)
@@ -251,16 +252,20 @@ def route_models(
     *,
     model_ids: Sequence[str] | None = None,
     lam: float = LAMBDA_DEFAULT,
+    task_mode: str | None = None,
 ) -> RoutingResult:
     """打分 → 实例选择（**不执行**，不碰 API），记录「选中的模型」。
 
     per-step 离线评估走这条：选中的模型 correct 用 ④b verdicts 查，不重跑 API。
     ``model_ids`` 缺省为三档画像；离线评估可传评测集有 verdict 的候选子集。
+    ``task_mode`` 为任务类型（single/multi/tool），缺省按 ``record["benchmark"]`` 推导，
+    供实例选择层的设备能力隔离使用（未注入 ``capabilities`` 时不产生任何过滤）。
     """
     ranked, scores = score_models(
         model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids, lam=lam
     )
-    selection: Selection = selector.select(ranked, assemble_context(record))
+    mode = task_mode if task_mode is not None else context_encoder.mode_of(record.get("benchmark", ""))
+    selection: Selection = selector.select(ranked, assemble_context(record), task_mode=mode)
     return RoutingResult(
         prefix_id=record_id(record),
         ranked=tuple(ranked),
@@ -282,6 +287,8 @@ def run_route(
     *,
     model_ids: Sequence[str] | None = None,
     lam: float = LAMBDA_DEFAULT,
+    query_guard: RoutingGuard | None = None,
+    task_mode: str | None = None,
 ) -> RoutingResult:
     """端到端：打分 → 实例选择 → 执行（真实云 API）。
 
@@ -289,12 +296,18 @@ def run_route(
     ``cloud`` 选择结果仍会由 agent 上云补首发问询）；``selected_*`` / ``is_cloud``
     用 :meth:`Agent.run` 返回的**实际执行** Selection 填充，换机/上云兜底时报告与
     实际执行一致（M4）。
+
+    红线 8 安全（可选，默认关闭）：``query_guard`` 注入后由 agent 在放行前校验 query；
+    ``task_mode``（缺省按 ``record["benchmark"]`` 推导）透传实例选择层做设备能力隔离。
     """
     ranked, scores = score_models(
         model, record, skill_profile, prev_correct=prev_correct, model_ids=model_ids, lam=lam
     )
     ctx = assemble_context(record)
-    selection, (output, latency) = Agent(selector, channel, executor).run(ranked, ctx)
+    mode = task_mode if task_mode is not None else context_encoder.mode_of(record.get("benchmark", ""))
+    selection, (output, latency) = Agent(
+        selector, channel, executor, query_guard=query_guard
+    ).run(ranked, ctx, task_mode=mode)
     return RoutingResult(
         prefix_id=record_id(record),
         ranked=tuple(ranked),
