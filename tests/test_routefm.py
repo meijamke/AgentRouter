@@ -41,6 +41,7 @@ from routefm import (
 )
 
 from answer_table import AnswerEntry
+from train import compute_delay
 
 
 # ---------------------------------------------------------------- 合成观测（无 API）
@@ -189,16 +190,17 @@ def _tiny_answer_table():
     rec_a = {"id": "p1", "benchmark": "qmsum", "messages": [{"role": "user", "content": "hello"}]}
     rec_b = {"id": "p2", "benchmark": "mtrag", "messages": [{"role": "user", "content": "query two"}]}
     records = {"p1": rec_a, "p2": rec_b}
-    weak = config.MODEL_TIERS["weak"].id      # input_tps=550, output_tps=100
-    medium = config.MODEL_TIERS["medium"].id  # input_tps=539, output_tps=80
+    weak = config.MODEL_TIERS["weak"].id
+    medium = config.MODEL_TIERS["medium"].id
+    # token 数是任意合成值；处理时延 = tokens/tps 随 config 实测 tps 推算，期望用 compute_delay 推导。
     answer_table = {
         "p1": {
-            weak: AnswerEntry(correct=True, input_tokens=550, output_tokens=100),    # delay = 1+1 = 2.0
-            medium: AnswerEntry(correct=False, input_tokens=539, output_tokens=80),  # delay = 1+1 = 2.0
+            weak: AnswerEntry(correct=True, input_tokens=550, output_tokens=100),
+            medium: AnswerEntry(correct=False, input_tokens=539, output_tokens=80),
         },
         "p2": {
             weak: AnswerEntry(correct=None, input_tokens=200, output_tokens=50),    # 未判定 → 跳过
-            medium: AnswerEntry(correct=True, input_tokens=1078, output_tokens=160),  # delay = 2+2 = 4.0
+            medium: AnswerEntry(correct=True, input_tokens=1078, output_tokens=160),
         },
     }
     return answer_table, records
@@ -215,14 +217,17 @@ def test_build_observations_skips_unjudged_and_uses_real_fields():
     o = obs[weak][0]
     assert o.quality == 1.0
     # 处理时延 = tokens/tps（端侧口径），不是 runs 实测 latency_ms。
-    assert o.delay == 2.0
+    assert o.delay == compute_delay(answer_table["p1"][weak], config.MODEL_PROFILES[weak])
     # 题目向量来自 router-visible 上下文（与 context_encoder 一致）。
     assert o.question_vec == tuple(context_encoder.encode(records["p1"]).to_vector())
 
-    # medium 有 p1(False,delay=2.0) + p2(True,delay=4.0)。
+    # medium 有 p1(False) + p2(True)。
     assert len(obs[medium]) == 2
     assert [o.quality for o in obs[medium]] == [0.0, 1.0]
-    assert [o.delay for o in obs[medium]] == [2.0, 4.0]
+    assert [o.delay for o in obs[medium]] == [
+        compute_delay(answer_table[pid][medium], config.MODEL_PROFILES[medium])
+        for pid in ("p1", "p2")
+    ]
 
 
 def test_build_observations_normalizes_delay_within_model():
@@ -240,13 +245,10 @@ def test_build_observations_ignores_latency_ms():
     # latency_ms 是云侧实测、网络主导，不进观测（附录）；成本只由 tokens/tps 决定。
     rec = {"id": "p1", "benchmark": "qmsum", "messages": [{"role": "user", "content": "hello"}]}
     weak = config.MODEL_TIERS["weak"].id
-    answer_table = {
-        "p1": {
-            weak: AnswerEntry(correct=True, input_tokens=550, output_tokens=100, latency_ms=99999.0),
-        }
-    }
+    entry = AnswerEntry(correct=True, input_tokens=550, output_tokens=100, latency_ms=99999.0)
+    answer_table = {"p1": {weak: entry}}
     obs = build_observations(answer_table, {"p1": rec})
-    assert obs[weak][0].delay == 2.0  # 只由 tokens/tps 决定，latency_ms 被忽略
+    assert obs[weak][0].delay == compute_delay(entry, config.MODEL_PROFILES[weak])  # 只由 tokens/tps 决定，latency_ms 被忽略
     assert obs[weak][0].delay_norm == 0.0
 
 
