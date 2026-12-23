@@ -51,7 +51,12 @@ FEATURE_DIM = 8
 
 @dataclass(frozen=True, slots=True)
 class ContextFeatures:
-    """8 维结构化上下文特征（不可变，字段顺序即向量顺序）。"""
+    """8 维结构化上下文特征（不可变，字段顺序即向量顺序）。
+
+    映射说明：§7 数据模型的 ``StepState``（完整上下文 / 上一步输出 / 步数 / λ偏好）无独立
+    具名 dataclass，落地为「本 8 维结构化特征 + :mod:`router` 的 λ（score 输入第 17 维）」，
+    即 ``StepState = ContextFeatures + λ``（结构化特征、非文本 embedding，见附录）。
+    """
 
     difficulty: float  # 难度指示（输入长度对数归一化）
     mode_single: float  # 模式·single

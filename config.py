@@ -1,7 +1,7 @@
 """模型画像三档 + endpoint 常量 + 密钥加载（docs/M1-详细设计.md §2）。
 
 - 三档模型画像：weak / medium / strong（实测 input/output token/s）。
-- 参数量 ``param_b`` 仅用于内存预估，不作速度代理。
+- 参数量 ``param_b``：用于内存预估，并作规模/能力先验特征进 score 排序，不作速度代理。
 - MoA 复合画像 ``moa:strong+medium+weak``（工单 M3.5-①，虚拟画像，不进单设备绑定）。
 - 密钥从 ``~/.agentrouter/secrets.json`` 读取（:func:`load_secrets`），
   严禁走环境变量（DSH 执行环境会剥掉含 ``KEY`` 的变量），严禁打印/回显密钥。

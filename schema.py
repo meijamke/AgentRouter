@@ -4,7 +4,8 @@
 三档画像的实测值与 endpoint 由 :mod:`config` 提供（工单②）。
 
 - ``input_tps`` / ``output_tps``：实测 token/s；
-- ``param_b``：参数量（单位：十亿，B），仅用于内存占用预估，不作速度代理；
+- ``param_b``：参数量（单位：十亿，B），用于内存占用预估，并作规模/能力先验特征进
+  score 排序（:func:`router.profile_features` 第 3 维），不作速度代理；
 - ``skills``：per-skill 能力画像，M1 由 SkillEval 认知诊断填充（工单③），默认为空；
 - ``kind``：画像类型，``single``（单模型，默认）/ ``composite``（复合画像，MoA）。
 
@@ -42,7 +43,7 @@ class ModelProfile:
     endpoint: str  # endpoint 名（见 config.ENDPOINTS）；复合画像为虚拟画像，空串
     input_tps: float  # 实测输入 token/s；复合画像为合成速度占位
     output_tps: float  # 实测输出 token/s；复合画像为合成速度占位
-    param_b: float  # 参数量（B），仅内存预估，不作速度代理；复合画像为 0（无单设备内存）
+    param_b: float  # 参数量（B），用于内存预估 + 作规模/能力先验特征进 score 排序，不作速度代理；复合画像为 0（无单设备内存）
     skills: Mapping[str, float] = field(default_factory=dict)  # per-skill 能力画像
     # ---- 画像类型 ---- #
     kind: str = KIND_SINGLE  # single / composite

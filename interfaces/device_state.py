@@ -27,6 +27,12 @@ class DeviceState:
     """某设备实时采集的状态快照（架构 v26 §4.2 / §7）。
 
     字段对应 §4.2 表：在线 / 内存可用 / 电量 / 温度 / 网络 / 负载 / 部署模型列表 / 各模型 busy。
+
+    口径：§7 字段表另列「设备折扣 d」与「can_execute」，二者为**派生字段**、由实例选择层
+    运行时维护、不落本 dataclass——折扣 d 由 ``agent.DiscountFn``（真机实现
+    :class:`real_telemetry.DiscountEMA`）承载，``can_execute`` 由
+    ``agent.InstanceSelector._is_available`` 的可用性过滤派生（对应 §5「设备折扣归实例选择层、
+    不进 score/DeviceState」的职责切分）。
     """
 
     device_id: str  # 设备唯一标识

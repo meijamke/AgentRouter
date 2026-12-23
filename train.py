@@ -50,6 +50,9 @@ torch.set_num_threads(1)
 
 # ---- 价值权重（§7 的 w_q / w_d，手工先验；默认 1.0/1.0，CLI --w-q/--w-d 可覆盖；
 #      §226 已注明残留，M2 用 λ 条件化缓解；w_d 的帕累托扫描见 probe_wd.py）
+#      口径（架构符合性审视）：附录注明「实测 w_d=1.0 被全用 medium 支配、调 w_d=0.25 才落
+#      medium↔strong 前沿」；代码默认仍 W_D=1.0（残留，未逐字对齐 0.25），以 probe_wd.py
+#      扫描定 M1 先验值、或 CLI --w-d 覆盖；部署期动态权衡交 M2 λ 旋钮。
 W_Q = 1.0  # 质量权重（correct ∈ {0,1}）
 W_D = 1.0  # 时延惩罚权重（组内 min-max 归一化后 ∈ [0,1]）
 
@@ -136,6 +139,10 @@ def compute_group_values(
     lam: float = 1.0,
 ) -> dict[str, float]:
     """一个 prefix（query）内的 V：质量 − λ·组内 min-max 归一化时延。
+
+    映射说明（架构符合性审视）：§6.2 字面公式是 ``V = w_q·correct − w_d·处理时延``
+    （原始秒值）；实现引入两处口径——① 组内 min-max 归一化时延（使质量 0/1 与时延可比），
+    ② λ 乘时延项（§2.4 旋钮，默认 1）——属提示级取舍，不改公式语义。
 
     ``corrects`` 可为 ``bool``（M1 的 0/1 GT）或 ``float``（M2 的替代信号软标签，见
     :mod:`online_update`）；``lam`` 是 λ 延迟惩罚系数（§2.4，默认 1），放大/缩小
