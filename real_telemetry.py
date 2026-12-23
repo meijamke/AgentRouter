@@ -401,7 +401,11 @@ class LiveDeviceRegistry:
 
 
 def output_tps_from_run(output_tokens: int, latency_ms: float) -> float:
-    """把一次真实推理观测换算成本端实测输出速度（token/s）。"""
+    """把一次真实推理观测换算成本端实测输出速度（token/s）。
+
+    口径：只按**输出** token 换算（折扣口径取舍见 :class:`DiscountEMA`；输入速度未单独
+    刻折扣，后续可拆输入/输出两维）。
+    """
     if latency_ms <= 0:
         return 0.0
     return float(output_tokens) / (latency_ms / 1000.0)
@@ -426,6 +430,15 @@ class DiscountEMA:
     - :meth:`set_initial`：**初始加载测**——设备首次加载该画像时测一次速度，设 d0；
     - :meth:`observe`：**运行时刻记录**——每次真实推理观测速度，EMA 向实测值靠拢；
     - 热降频时实测速度下降 → d 随之下降（§4「设备折扣 EMA 能否跟上热降频」验证核心）。
+
+    口径取舍（架构符合性审视 D4）：折扣**只按输出 token/s** 标定——§5 处理时延 = 输入 +
+    输出两维，本类未对输入速度单独刻折扣。M1 无折扣实采、默认 d=1.0，属可后续补全的
+    建模选择；M3 真机实采时可拆「输入 / 输出」两维折扣，或按「输入+输出处理时延」合成
+    单一折扣再注入排序。
+
+    平滑系数 ``alpha=0.3``（架构符合性审视 D5）：§5.1 示例「α 取小，如 0.1」非硬值；
+    0.3 仍属「取小」，EMA 半衰期 ≈2 次观测（0.1 ≈7 次），更快跟上热降频，又不追瞬时
+    波动（热降频验证见 ``tests/test_real_telemetry.py::test_discount_ema_tracks_thermal_throttling_decay``）。
 
     实现 :class:`agent.DiscountFn` 签名（``(device_id, model_id) -> float``），可直接传给
     :class:`agent.InstanceSelector(discount=...)``；未观测到的 (device, model) 回默认折扣。

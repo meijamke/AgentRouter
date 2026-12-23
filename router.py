@@ -8,11 +8,14 @@
 模型画像特征（8 维）：
   1. ``input_tps`` 归一化（÷1000）
   2. ``output_tps`` 归一化（÷1000）
-  3. ``param_b`` 对数归一化（仅内存预估，不作速度代理）
+  3. ``param_b`` 对数归一化（作规模/能力先验特征进排序，不作速度代理；速度由 tps 独立表达）
   4-8. 5 个 per-skill 能力分（:mod:`skill_eval`，缺观测 0.0）
 
 λ（1 维，最后一位）：延迟惩罚系数，默认 1，换偏好免重训（faster→λ×2、accurate→λ÷2，
 限 ``[LAMBDA_MIN, LAMBDA_MAX]``），见 :func:`adjust_lambda` / :func:`clamp_lambda`。
+
+§7 的 ``RouteOutput``（画像 id 排序）无独立具名 dataclass，落地为 ``list[str]``——本模块
+产出 score，由 :func:`train.predict_order` / :mod:`routing_eval` 按 score 降序排成画像 id 列表。
 """
 
 from __future__ import annotations
