@@ -32,8 +32,15 @@ import json
 import secrets
 from typing import Callable
 
-from device_env import ModelExecutionError, UnknownDeviceError
-from interfaces import CallFailure, Context, DeviceState, InferenceResult, ModelExecutor
+from interfaces import (
+    CallFailure,
+    Context,
+    DeviceState,
+    InferenceResult,
+    ModelExecutionError,
+    ModelExecutor,
+    UnknownDeviceError,
+)
 from interfaces.sparklink import (
     LINK_RECV_TIMEOUT_MS,
     LinkId,

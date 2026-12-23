@@ -23,7 +23,13 @@ from __future__ import annotations
 from typing import Any
 
 import config
-from interfaces import CallFailure, Context, InferenceResult, ModelExecutor
+from interfaces import (
+    Context,
+    InferenceResult,
+    ModelExecutionError,
+    ModelExecutor,
+    UnknownDeviceError,
+)
 from interfaces.device_state import DeviceState, NetworkInfo
 from scoring_pipeline import ApiClient, DEFAULT_TIMEOUT_S, OpenAIApiClient, ctx_to_messages
 
@@ -103,31 +109,11 @@ class StaticDeviceRegistry:
         return list(_STATIC_DEVICES)
 
 
-# ---------------------------------------------------------------- 异常
+# ---------------------------------------------------------------- 异常（re-export）
 
-class ModelExecutionError(CallFailure):
-    """模型调用失败（超时/网络/鉴权/解析等，``status != "ok"``）。
-
-    携带 ``status`` / ``latency_ms`` / ``detail``，供 agent 捕获后回实例选择层
-    换下一个可用实例（§3.2 调用失败 → 换机）。
-    """
-
-    def __init__(self, model_id: str, status: str, latency_ms: float, detail: str = "") -> None:
-        self.model_id = model_id
-        self.status = status
-        self.latency_ms = latency_ms
-        self.detail = detail
-        super().__init__(
-            f"模型 {model_id} 调用失败（{status}，{latency_ms:.1f}ms）：{detail}"
-        )
-
-
-class UnknownDeviceError(KeyError):
-    """``device_id`` 不在静态设备表里（映射失败）。"""
-
-    def __init__(self, device_id: str) -> None:
-        self.device_id = device_id
-        super().__init__(f"未知设备：{device_id}")
+# ModelExecutionError / UnknownDeviceError 已上移到 interfaces.errors（D6），
+# 这里 re-export 兼容旧调用方（``from device_env import ModelExecutionError`` 仍可用）；
+# M1/M3 新代码统一从 interfaces 导入（mesh_env / edge_env / real_env / real_latency 已改）。
 
 
 # ---------------------------------------------------------------- ModelExecutor
