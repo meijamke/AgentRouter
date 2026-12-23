@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
@@ -44,6 +45,8 @@ from device_env import CloudModelExecutor, CloudRemoteChannel, StaticDeviceRegis
 from interfaces import ModelExecutor, RemoteChannel
 from router import COMPOSITE_LAMBDA_DEFAULT, LAMBDA_DEFAULT, ScoreNet
 from scoring_pipeline import normalize_messages
+
+_logger = logging.getLogger(__name__)
 
 # 路由候选 = 三档模型画像（weak / medium / strong），与 train 的 GT 一致。
 TIER_MODEL_IDS: tuple[str, ...] = tuple(p.id for p in config.MODEL_TIERS.values())
@@ -114,11 +117,18 @@ def score_models(
     model_ids: Sequence[str] | None = None,
     prev_correct: bool | None = None,
     lam: float = LAMBDA_DEFAULT,
+    *,
+    budget_ms: float | None = None,
+    budget_policy: str = router.BUDGET_POLICY_LOG,
 ) -> tuple[list[str], dict[str, float]]:
     """score 打分：返回 ``(score 降序画像 id, {画像 id: score})``。
 
     :func:`rank_models` 只取排序；这里额外返回每档 score，供 M2 轨迹采集点记录
     「打分」步骤（router 输出，不含设备）。``lam`` 作为 score 网络第 17 维输入。
+
+    ``budget_ms`` / ``budget_policy`` 为**可选**时延预算断言（红线 10，默认关闭不破坏）：
+    端侧 score 前向超过 ``budget_ms`` 毫秒时，``log`` 记录告警后继续（分数照常可用）、
+    ``reject`` 抛 :class:`router.LatencyBudgetViolation` 拒绝把超时决策继续往前传。
     """
     ids = list(model_ids) if model_ids is not None else list(TIER_MODEL_IDS)
     features = route_features(record, ids, skill_profile, prev_correct=prev_correct, lam=lam)
@@ -127,9 +137,19 @@ def score_models(
     model.eval()
     try:
         with torch.no_grad():
-            scores = model(x)
+            result = router.forward_with_budget(
+                model, x, budget_ms=budget_ms, policy=budget_policy
+            )
+            scores = result.scores
     finally:
         model.train(training)  # 打分不改变调用方的 train/eval 状态（ScoreNet 无 dropout/BN，但保留约定）
+    if result.over_budget:
+        _logger.warning(
+            "score 前向超预算：%.3f ms > %.3f ms（policy=%s）",
+            result.elapsed_ms,
+            budget_ms,
+            budget_policy,
+        )
     scores_by_id = {ids[i]: float(scores[i].item()) for i in range(len(ids))}
     order = sorted(range(len(ids)), key=lambda i: -scores[i].item())
     return [ids[i] for i in order], scores_by_id

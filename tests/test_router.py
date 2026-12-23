@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
+import router
 from config import MODEL_TIERS, MODEL_PROFILES, MOA_ID
 from router import (
+    BUDGET_POLICY_LOG,
+    BUDGET_POLICY_REJECT,
     CONTEXT_DIM,
     INPUT_DIM,
     LAMBDA_DIM,
     PROFILE_DIM,
+    LatencyBudgetViolation,
     ScoreNet,
     adjust_lambda,
     clamp_lambda,
     count_parameters,
+    forward_with_budget,
     profile_features,
     with_lambda,
 )
@@ -132,3 +138,51 @@ def test_deterministic_scores_after_manual_seed():
     m2 = ScoreNet()
     b = m2(x).item()
     assert a == b
+
+
+# ---------------------------------------------------------------- 决策时延预算（红线 10）
+
+def _boom_perf_counter():
+    raise AssertionError("预算关闭时不该调用 perf_counter 计时")
+
+
+def test_forward_with_budget_off_by_default_no_timing(monkeypatch):
+    # 默认 budget_ms=None：不计时、不拦截，行为与直接 forward 一致（红线 10「默认不破坏」）。
+    model = ScoreNet()
+    x = torch.randn(1, INPUT_DIM)
+    monkeypatch.setattr(router.time, "perf_counter", _boom_perf_counter)
+    result = forward_with_budget(model, x)
+    assert result.over_budget is False
+    assert result.elapsed_ms == 0.0
+    assert tuple(result.scores.shape) == (1,)
+
+
+def test_forward_with_budget_log_records_over_budget(monkeypatch):
+    # log 策略：超预算返回 over_budget=True + 真实耗时，分数照常可用（可审计、可降级继续）。
+    model = ScoreNet()
+    x = torch.randn(1, INPUT_DIM)
+    ticks = iter([0.0, 2.0])  # start=0, end=2s → 2000ms
+    monkeypatch.setattr(router.time, "perf_counter", lambda: next(ticks))
+    result = forward_with_budget(model, x, budget_ms=1.0, policy=BUDGET_POLICY_LOG)
+    assert result.over_budget is True
+    assert result.elapsed_ms == 2000.0
+    assert tuple(result.scores.shape) == (1,)
+
+
+def test_forward_with_budget_within_budget_not_flagged(monkeypatch):
+    model = ScoreNet()
+    x = torch.randn(1, INPUT_DIM)
+    ticks = iter([0.0, 0.5])  # 500ms < 1000ms 预算
+    monkeypatch.setattr(router.time, "perf_counter", lambda: next(ticks))
+    result = forward_with_budget(model, x, budget_ms=1000.0)
+    assert result.over_budget is False
+    assert result.elapsed_ms == 500.0
+
+
+def test_forward_with_budget_reject_raises_when_over_budget(monkeypatch):
+    model = ScoreNet()
+    x = torch.randn(1, INPUT_DIM)
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr(router.time, "perf_counter", lambda: next(ticks))
+    with pytest.raises(LatencyBudgetViolation):
+        forward_with_budget(model, x, budget_ms=1.0, policy=BUDGET_POLICY_REJECT)
