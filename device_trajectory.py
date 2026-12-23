@@ -40,7 +40,7 @@ import routing_eval
 from agent import Agent, InstanceSelector
 from common import default_cache_path, utc_now_iso
 from interfaces import Context, ModelExecutor, RemoteChannel
-from router import ScoreNet
+from router import BUDGET_POLICY_LOG, ScoreNet
 from train import DEFAULT_EPOCHS, DEFAULT_LR, DEFAULT_SEED
 
 # 环境变量：覆盖 device_trajectories.jsonl 默认落盘路径（仓库外，不进 git）。
@@ -278,6 +278,98 @@ class DeviceTrajectoryStore:
         return {s.prefix_id for s in self.load()}
 
 
+# ---------------------------------------------------------------- 决策回放/解释（红线 9）
+
+@dataclass(frozen=True, slots=True)
+class DecisionReplay:
+    """一步路由决策的回放/解释记录（可审计，红线 9）。
+
+    从已落盘的 :class:`DeviceTrajectoryStep` 重建：候选排序 ``ranked``、每档 ``scores``、
+    实际 ``selected_model_id`` / ``selected_device_id`` / ``is_cloud``，外加一条可读的
+    ``reason``（为什么选中该模型：score 首选 / 换机兜底 / 上云兜底）。
+    """
+
+    prefix_id: str
+    instance_id: str
+    step_index: int
+    ranked: tuple[str, ...]
+    scores: Mapping[str, float]
+    selected_model_id: str | None
+    selected_device_id: str | None
+    is_cloud: bool
+    reason: str
+    collected_at: str
+
+
+def explain_decision(step: DeviceTrajectoryStep) -> str:
+    """从一步轨迹重建「为什么选中该模型」的可读理由（确定性，不回跑设备、不猜）。
+
+    理由分层，与 :meth:`DeviceTrajectoryCollector.collect_step` 的落盘口径一致：
+
+    - 上云兜底：本地候选设备不可用/失败，执行 router 首选画像；
+    - score 首选：选中模型 = 打分第一候选；
+    - 换机兜底：首选设备失败，落到第 k 候选；
+    - 无实际执行：本地候选与上云均失败（``selected_model_id`` 为 None）。
+    """
+    ranked = list(step.ranked)
+    selected = step.selected_model_id
+    if step.is_cloud:
+        return f"上云兜底：本地候选设备不可用/失败，执行 router 首选画像 {selected or '（无）'}"
+    if selected is None:
+        return "无实际执行：本地候选与上云均失败"
+    if not ranked:
+        return f"无候选排序，直接执行 {selected}"
+    if selected == ranked[0]:
+        score = step.scores.get(selected)
+        score_s = f"{score:.4f}" if score is not None else "?"
+        return f"score 首选：{selected} 打分最高（score={score_s}），排序 {ranked}"
+    if selected in ranked:
+        k = ranked.index(selected) + 1
+        return f"换机兜底：首选 {ranked[0]} 失败，落到第 {k} 候选 {selected}"
+    return f"实际执行 {selected}（不在候选排序 {ranked} 中）"
+
+
+def replay_step(step: DeviceTrajectoryStep) -> DecisionReplay:
+    """把一步轨迹重建成可审计的回放记录（候选排序 / 分数 / 选中 / 理由）。"""
+    return DecisionReplay(
+        prefix_id=step.prefix_id,
+        instance_id=step.instance_id,
+        step_index=step.step_index,
+        ranked=tuple(step.ranked),
+        scores=dict(step.scores),
+        selected_model_id=step.selected_model_id,
+        selected_device_id=step.selected_device_id,
+        is_cloud=step.is_cloud,
+        reason=explain_decision(step),
+        collected_at=step.collected_at,
+    )
+
+
+def replay_to_dict(replay: DecisionReplay) -> dict[str, Any]:
+    """:class:`DecisionReplay` → JSON 可序列化字典（供 CLI/日志输出）。"""
+    return {
+        "prefix_id": replay.prefix_id,
+        "instance_id": replay.instance_id,
+        "step_index": replay.step_index,
+        "ranked": list(replay.ranked),
+        "scores": dict(replay.scores),
+        "selected_model_id": replay.selected_model_id,
+        "selected_device_id": replay.selected_device_id,
+        "is_cloud": replay.is_cloud,
+        "reason": replay.reason,
+        "collected_at": replay.collected_at,
+    }
+
+
+def replay_trajectories(path: Path | str | None = None) -> list[DecisionReplay]:
+    """读轨迹 JSONL（默认 :func:`default_trajectory_path`）→ 重建每一步决策回放。
+
+    只读、幂等、不回跑设备：``ranked`` / ``scores`` / ``selected_*`` 直接来自已落盘的
+    决策留痕，``reason`` 由 :func:`explain_decision` 从留痕确定性重建。
+    """
+    return [replay_step(s) for s in DeviceTrajectoryStore(path).load()]
+
+
 # ---------------------------------------------------------------- 采集点
 
 class DeviceTrajectoryCollector:
@@ -307,6 +399,8 @@ class DeviceTrajectoryCollector:
         model_ids: Sequence[str] | None = None,
         observe_all: bool = False,
         candidate_devices: Mapping[str, str] | None = None,
+        forward_budget_ms: float | None = None,
+        forward_budget_policy: str = BUDGET_POLICY_LOG,
     ) -> None:
         self._model = model
         self._skill_profile = skill_profile
@@ -318,6 +412,10 @@ class DeviceTrajectoryCollector:
         self._model_ids = list(model_ids) if model_ids is not None else list(DEFAULT_CANDIDATE_IDS)
         self._observe_all = observe_all
         self._candidate_devices = dict(candidate_devices or {})
+        # 可选时延预算（红线 10）：None = 关闭（默认不破坏）；否则透传给 score_models 做
+        # 越界「记录（log）/ 拒绝（reject）」，端侧超时决策可拦截降级。
+        self._forward_budget_ms = forward_budget_ms
+        self._forward_budget_policy = forward_budget_policy
 
     @property
     def store(self) -> DeviceTrajectoryStore:
@@ -366,7 +464,16 @@ class DeviceTrajectoryCollector:
         口径一致；直接单条调用时回退到 :func:`_instance_id_of` 的默认占位。
         """
         ranked, scores = routing_eval.score_models(
-            self._model, record, self._skill_profile, prev_correct=prev_correct, model_ids=self._model_ids
+            self._model,
+            record,
+            self._skill_profile,
+            prev_correct=prev_correct,
+            model_ids=self._model_ids,
+            **(
+                {"budget_ms": self._forward_budget_ms, "budget_policy": self._forward_budget_policy}
+                if self._forward_budget_ms is not None
+                else {}
+            ),
         )
         ctx: Context = routing_eval.assemble_context(record)
         selection, (output, latency_ms) = Agent(self._selector, self._channel, self._executor).run(ranked, ctx)
@@ -522,11 +629,38 @@ def _build_parser() -> argparse.ArgumentParser:
         help="注入本地可判的 judge 回调（evaluator.judge_record + 真实 API），判定每步 success；"
         "未接 judge 时拒绝采集（success 恒 None → 重训丢弃全部样本）。",
     )
+    parser.add_argument(
+        "--replay",
+        action="store_true",
+        help="决策回放/解释（红线 9）：读轨迹 JSONL（--trajectories-path）重建候选排序/分数/选中/理由"
+        "并逐行打印 JSON，不回跑设备、不接 judge。",
+    )
+    parser.add_argument(
+        "--forward-budget-ms",
+        type=float,
+        default=None,
+        help="端侧 score 前向时延预算（毫秒，红线 10）：超过预算按 --forward-budget-policy 记录/拒绝，"
+        "缺省关闭（不破坏）。",
+    )
+    parser.add_argument(
+        "--forward-budget-policy",
+        default=BUDGET_POLICY_LOG,
+        choices=[BUDGET_POLICY_LOG, "reject"],
+        help="超预算策略：log = 记录告警后继续；reject = 抛 LatencyBudgetViolation 拦截降级（默认 log）。",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+
+    # 决策回放（红线 9）：短路在读轨迹 JSONL 上，不回跑设备，也不要求 judge。
+    if args.replay:
+        replays = replay_trajectories(args.trajectories_path)
+        for r in replays:
+            print(json.dumps(replay_to_dict(r), ensure_ascii=False))
+        print(f"回放决策步数 : {len(replays)}", file=sys.stderr)
+        return 0
 
     # judge 接线：--judge 注入本地可判的 judge 回调（真实 API 判 success）；不接则显式
     # 拒绝采集，避免 success 恒 None → trajectory_retrain 丢弃全部样本（空正确率轨迹）。
@@ -605,6 +739,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         judge=judge,
         observe_all=args.observe_all,
         candidate_devices=invert_device_profiles(EDGE_DEVICE_PROFILES),
+        forward_budget_ms=args.forward_budget_ms,
+        forward_budget_policy=args.forward_budget_policy,
     )
 
     summary = collect_device_trajectories(

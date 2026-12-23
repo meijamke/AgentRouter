@@ -21,6 +21,8 @@
 from __future__ import annotations
 
 import math
+import time
+from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from torch import nn
@@ -91,6 +93,63 @@ def adjust_lambda(lam: float, preference: str | None) -> float:
 def with_lambda(features: Sequence[float], lam: float) -> list[float]:
     """把 ``context(8)+profile(8)`` 特征拼接上 λ 得到 17 维 score 网络输入。"""
     return [float(v) for v in features] + [clamp_lambda(lam)]
+
+
+# ---- 决策时延预算（红线 10）----
+
+# 超预算策略：``log`` = 记录后继续（返回 ``over_budget=True``，可审计）；``reject`` = 拒绝
+# （抛 :class:`LatencyBudgetViolation`，端侧超时决策不继续往前传）。默认关闭（预算为 None）。
+BUDGET_POLICY_LOG = "log"
+BUDGET_POLICY_REJECT = "reject"
+
+
+class LatencyBudgetViolation(RuntimeError):
+    """score 前向超过时延预算且策略为 ``reject`` 时抛出（红线 10 硬预算拦截）。"""
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetedForward:
+    """一次带时延预算的 score 前向结果。
+
+    - ``scores``：``(*)`` 标量 score（形如 ``ScoreNet(x)`` 的输出）；
+    - ``elapsed_ms``：本次前向耗时（毫秒，单次计时，越界检测而非精度测量）；
+    - ``over_budget``：是否超过 ``budget_ms``（预算关闭时恒 False）。
+    """
+
+    scores: object  # torch.Tensor：(*) 标量 score（不在此模块顶层引入张量类型）
+    elapsed_ms: float
+    over_budget: bool
+
+
+def forward_with_budget(
+    model,
+    x,
+    *,
+    budget_ms: float | None = None,
+    policy: str = BUDGET_POLICY_LOG,
+) -> BudgetedForward:
+    """端侧 score 前向 + 可选时延预算（**默认 ``budget_ms=None`` 关闭，不测时、不拦截**）。
+
+    ``budget_ms`` 为决策时延预算（毫秒，红线 10 的端侧 ~1ms 口径）；单次前向超过时：
+
+    - ``policy="log"``（默认）：返回 ``over_budget=True`` 供调用方记录/告警，分数照常可用；
+    - ``policy="reject"``：抛 :class:`LatencyBudgetViolation`（拒绝把超时决策继续往前传，
+      调用方可在上层降级）。
+
+    ``budget_ms=None`` 时完全不计时，行为与直接 ``model(x)`` 一致（零开销、不破坏默认路径）。
+    单次前向计时是「越界检测」而非精度测量——精度口径见 :func:`train.measure_forward_ms`。
+    """
+    if budget_ms is None:
+        return BudgetedForward(scores=model(x), elapsed_ms=0.0, over_budget=False)
+    start = time.perf_counter()
+    scores = model(x)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    over_budget = elapsed_ms > float(budget_ms)
+    if over_budget and policy == BUDGET_POLICY_REJECT:
+        raise LatencyBudgetViolation(
+            f"score 前向耗时 {elapsed_ms:.3f} ms 超过预算 {budget_ms:.3f} ms"
+        )
+    return BudgetedForward(scores=scores, elapsed_ms=elapsed_ms, over_budget=over_budget)
 
 
 class ScoreNet(nn.Module):

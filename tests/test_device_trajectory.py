@@ -16,11 +16,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 import routing_eval
 import device_trajectory
 from agent import InstanceSelector
 from device_env import DEVICE_MODELS, ModelExecutionError, StaticDeviceRegistry
 from device_trajectory import (
+    DecisionReplay,
     DeviceCollectionSummary,
     DeviceTrajectoryCollector,
     DeviceTrajectoryStep,
@@ -29,14 +32,18 @@ from device_trajectory import (
     build_judge_callback,
     collect_device_trajectories,
     estimate_tokens,
+    explain_decision,
     missing_judge_reason,
     observation_from_dict,
     observation_to_dict,
+    replay_step,
+    replay_to_dict,
+    replay_trajectories,
     step_from_dict,
     step_to_dict,
     step_prefix_id,
 )
-from router import ScoreNet
+from router import LatencyBudgetViolation, ScoreNet
 from scoring_pipeline import ApiResult
 
 WEAK = routing_eval.WEAK_ID
@@ -503,3 +510,156 @@ def test_observe_candidate_failure_records_success_none(tmp_path: Path):
     assert obs.end_to_end_latency_ms == 0.0
     assert obs.input_tokens == 0  # 失败时 output=None、ctx 未写入 token 估算
     assert obs.output_tokens == 0
+
+
+# ---------------------------------------------------------------- 决策回放/解释（红线 9）
+
+
+def test_explain_decision_score_first():
+    reason = explain_decision(_step())
+    assert "score 首选" in reason
+    assert STRONG in reason
+
+
+def test_explain_decision_failover():
+    step = DeviceTrajectoryStep(
+        instance_id="inst1",
+        step_index=0,
+        benchmark="qmsum",
+        context="c",
+        ranked=(STRONG, MEDIUM, WEAK),
+        scores={WEAK: 0.1, MEDIUM: 0.5, STRONG: 0.9},
+        selected_model_id=MEDIUM,
+        selected_device_id="device-medium",
+        is_cloud=False,
+        output="o",
+        observations={MEDIUM: _obs()},
+    )
+    reason = explain_decision(step)
+    assert "换机兜底" in reason
+    assert "第 2 候选" in reason
+    assert MEDIUM in reason
+
+
+def test_explain_decision_cloud_fallback():
+    step = DeviceTrajectoryStep(
+        instance_id="inst1",
+        step_index=0,
+        benchmark="qmsum",
+        context="c",
+        ranked=(STRONG, MEDIUM, WEAK),
+        scores={WEAK: 0.1, MEDIUM: 0.5, STRONG: 0.9},
+        selected_model_id=STRONG,
+        selected_device_id=None,
+        is_cloud=True,
+        output="o",
+        observations={STRONG: _obs()},
+    )
+    assert "上云兜底" in explain_decision(step)
+
+
+def test_explain_decision_no_execution():
+    step = DeviceTrajectoryStep(
+        instance_id="inst1",
+        step_index=0,
+        benchmark="qmsum",
+        context="c",
+        ranked=(),
+        scores={},
+        selected_model_id=None,
+        selected_device_id=None,
+        is_cloud=False,
+        output=None,
+    )
+    assert "无实际执行" in explain_decision(step)
+
+
+def test_replay_step_rebuilds_decision_fields():
+    step = _step()
+    replay = replay_step(step)
+    assert isinstance(replay, DecisionReplay)
+    assert replay.prefix_id == "inst1@0"
+    assert replay.ranked == (STRONG, MEDIUM, WEAK)
+    assert replay.scores == step.scores
+    assert replay.selected_model_id == STRONG
+    assert replay.selected_device_id == "device-strong"
+    assert replay.reason == explain_decision(step)
+
+
+def test_replay_trajectories_reads_jsonl_and_rebuilds(tmp_path: Path):
+    store = DeviceTrajectoryStore(tmp_path / "t.jsonl")
+    store.append(_step("inst1", 0))
+    store.append(_step("inst2", 0))
+
+    replays = replay_trajectories(store.path)
+    assert len(replays) == 2
+    assert [r.instance_id for r in replays] == ["inst1", "inst2"]
+    d = replay_to_dict(replays[0])
+    assert d["ranked"] == [STRONG, MEDIUM, WEAK]
+    assert d["scores"] == {WEAK: 0.1, MEDIUM: 0.5, STRONG: 0.9}
+    assert d["selected_model_id"] == STRONG
+    assert "reason" in d
+
+
+def test_replay_trajectories_missing_file_is_empty(tmp_path: Path):
+    assert replay_trajectories(tmp_path / "missing.jsonl") == []
+
+
+def test_main_replay_prints_json_without_judge(tmp_path: Path, capsys):
+    store = DeviceTrajectoryStore(tmp_path / "t.jsonl")
+    store.append(_step("inst1", 0))
+    rc = device_trajectory.main(
+        ["--replay", "--trajectories-path", str(store.path)]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    parsed = [json.loads(line) for line in out.strip().splitlines() if line.strip()]
+    assert len(parsed) == 1
+    assert parsed[0]["ranked"] == [STRONG, MEDIUM, WEAK]
+    assert "reason" in parsed[0]
+
+
+# ---------------------------------------------------------------- 端侧时延预算（红线 10）
+
+
+def test_collect_step_rejects_over_budget_forward(tmp_path: Path, monkeypatch):
+    """端侧 score 前向超预算且 policy=reject → collect_step 抛 LatencyBudgetViolation（不执行）。"""
+    ticks = iter([0.0, 2.0])  # start=0, end=2s → 2000ms > 1ms 预算
+    monkeypatch.setattr(
+        device_trajectory.routing_eval.router.time, "perf_counter", lambda: next(ticks)
+    )
+
+    class _Chan:
+        def call(self, device_id, model_id, ctx):
+            raise AssertionError("reject 应在执行前抛，不该走到 channel")
+
+    class _Exec:
+        def execute(self, model_id, ctx):
+            raise AssertionError("reject 应在执行前抛，不该走到 executor")
+
+    collector = DeviceTrajectoryCollector(
+        ScoreNet(),
+        {},
+        InstanceSelector(StaticDeviceRegistry()),
+        _Chan(),
+        _Exec(),
+        DeviceTrajectoryStore(tmp_path / "t.jsonl"),
+        judge=lambda rec, out: True,
+        forward_budget_ms=1.0,
+        forward_budget_policy="reject",
+    )
+    with pytest.raises(LatencyBudgetViolation):
+        collector.collect_step(_record("p1"))
+
+
+def test_collect_step_budget_off_by_default_no_timing(tmp_path: Path, monkeypatch):
+    """默认 forward_budget_ms=None：collect_step 不测时、不拦截（行为与旧版一致）。"""
+    monkeypatch.setattr(
+        device_trajectory.routing_eval.router.time,
+        "perf_counter",
+        lambda: (_ for _ in ()).throw(AssertionError("预算关闭时不该计时")),
+    )
+    collector, store, calls = _collector(tmp_path, judge=lambda rec, out: True)
+    step = collector.collect_step(_record("p1"))
+    assert step.selected_model_id == step.ranked[0]
+    assert len(calls) == 1

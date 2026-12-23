@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
 
 import routing_eval
 from agent import InstanceSelector
 from answer_table import AnswerEntry
 from device_env import DEVICE_MODELS, ModelExecutionError, StaticDeviceRegistry
-from router import INPUT_DIM, ScoreNet
+from router import INPUT_DIM, LatencyBudgetViolation, ScoreNet
 from train import Query
 
 WEAK = routing_eval.WEAK_ID
@@ -338,6 +339,40 @@ def test_score_models_accepts_non_default_lambda():
     order, scores = routing_eval.score_models(model, _record("p"), {}, lam=2.0)
     assert sorted(order) == sorted(TIERS)
     assert set(scores) == set(TIERS)
+
+
+# ---------------------------------------------------------------- 时延预算（红线 10）
+
+
+def _boom_perf_counter():
+    raise AssertionError("预算关闭时不该调用 perf_counter 计时")
+
+
+def test_score_models_budget_off_by_default_no_timing(monkeypatch):
+    model = ScoreNet()
+    monkeypatch.setattr(routing_eval.router.time, "perf_counter", _boom_perf_counter)
+    order, scores = routing_eval.score_models(model, _record("p"), {})
+    assert sorted(order) == sorted(TIERS)
+    assert set(scores) == set(TIERS)
+
+
+def test_score_models_budget_log_continues_when_over_budget(monkeypatch):
+    model = ScoreNet()
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr(routing_eval.router.time, "perf_counter", lambda: next(ticks))
+    order, scores = routing_eval.score_models(model, _record("p"), {}, budget_ms=1.0)
+    assert sorted(order) == sorted(TIERS)
+    assert set(scores) == set(TIERS)
+
+
+def test_score_models_budget_reject_raises_when_over_budget(monkeypatch):
+    model = ScoreNet()
+    ticks = iter([0.0, 2.0])
+    monkeypatch.setattr(routing_eval.router.time, "perf_counter", lambda: next(ticks))
+    with pytest.raises(LatencyBudgetViolation):
+        routing_eval.score_models(
+            model, _record("p"), {}, budget_ms=1.0, budget_policy="reject"
+        )
 
 
 def test_run_route_accepts_non_default_lambda():
