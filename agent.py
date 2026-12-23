@@ -11,10 +11,11 @@
         for id in 排序:
             devices = DeviceRegistry.query() 中部署了该 id 的设备
             ① 可用性过滤（在线/内存/电量/温度/负载/部署/模型不 busy）
-            ② 按设备折扣 d 降序排候选
+            ② 按「设备折扣 d 降序 + 网络时延升序」排候选
             ③ 选 (模型id, 设备id) 返回；执行失败 → 回这层要下一个（换机）
         # 本地候选都不满足
-        上云：直接 ModelExecutor 云侧问询（router 首选画像）
+        上云：先过 cloud_policy 决策点（询问用户），获准才 ModelExecutor 云侧问询
+              （router 首选画像）；未获准 → 抛 CloudNotAllowedError
 
 关键点：
 
@@ -30,6 +31,9 @@
   允许的档位 + 任务类型）与 ``query_guard``（:class:`route_security.RoutingGuard`，query 输入
   校验 + 额度）；默认均未注入 → 全放行，行为等同 M1 现状。query 被守卫拒绝时抛
   :class:`route_security.QueryRejected`，不外发到任何设备；
+- **资源公平（红线 7）**：注入 ``usage_budget``（按设备/时间窗的占用用量预算）与
+  ``consent``（占用他机需用户同意）两个可注入决策点，默认允许/无配额（等同现状）；
+  预算耗尽或未征得同意的设备在可用性过滤阶段即被排除；
 - **复合实例（工单 M3.5-②）**：注入 ``profiles``（``model_id → ModelProfile``）后，
   ``select()`` 对复合画像（``kind == "composite"``）返回一组设备——proposer 各占一台 +
   aggregator 占一台，整组全部可用且空闲才命中；选中时对整组加锁，调用失败整组标记
@@ -40,6 +44,11 @@
   任一调用失败整组标记失败回退。聚合只针对纯文本回答，工具调用仍回主 agent 执行。
 - **折扣 d = 本端实测速度 ÷ 标准速度**：M1 设备是同一批云模型，d 由注入的默认值提供
   （默认 1.0），真机才实采；
+- **网络时延 = 注入点 ``latency``（设备↔设备 RTT）**：排序第二维（折扣并列时 RTT 小者优先，
+  见 D1）；M1 默认 0.0 保持现状不变，M3 接 ``real_latency`` 的滑动平均 RTT；
+- **上云决策点 = 注入点 ``cloud_policy``**：本地候选耗尽时先询问是否上云（见 D2）；M1 默认
+  True 自动上云（现状不变），上层实现「通知用户是否上云」（§3.1/§8），拒绝时抛
+  ``CloudNotAllowedError``、不静默上云；
 - **超时即失败**：channel/executor 抛**已知调用失败**（``CallFailure`` /
   ``ConnectionError`` / ``TimeoutError``）视为「调用失败」→ 换机；本地耗尽 → 上云。
   编程缺陷（ValueError/TypeError 等）原样上抛，不吞成死循环换机。
@@ -49,11 +58,12 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
 from interfaces import (
     CallFailure,
+    CloudNotAllowedError,
     Context,
     DeviceRegistry,
     DeviceState,
@@ -85,6 +95,86 @@ DiscountFn = Callable[[str, str], float]
 def _default_discount(device_id: str, model_id: str) -> float:
     """M1 默认折扣：设备退化为同一批云模型，本端速度 = 标准速度 → d=1.0。"""
     return DEFAULT_DISCOUNT
+
+
+# 网络时延函数签名：(device_id, model_id) -> RTT 毫秒（越小越优先）。
+LatencyFn = Callable[[str, str], float]
+
+
+def _default_latency(device_id: str, model_id: str) -> float:
+    """M1 默认网络时延：设备退化为同一批云模型、无真实 RTT → 0.0（排序现状不变）。"""
+    return 0.0
+
+
+# 上云决策点签名：本地候选耗尽时是否允许上云（§3.1/§8「通知用户是否上云」）。
+CloudPolicyFn = Callable[[], bool]
+
+
+def _default_cloud_policy() -> bool:
+    """M1 默认上云决策：库内无交互式用户，自动允许上云（保持现状）。"""
+    return True
+
+
+# ------------------------------------------------------------------ 资源公平（红线 7）
+
+# 设备占用配额（红线 7）：按设备/时间窗的用量预算。选择层在授予租约**前**经此决策点
+# 问「该设备在本时间窗内是否还有剩余预算」；True=可占用，False=预算耗尽、跳过。
+# 签名 (device_id, model_id, now, duration) -> bool，duration = 拟占用时长（= 租约时长）。
+UsageBudgetFn = Callable[[str, str, float, float], bool]
+
+# 占用他机需用户同意（红线 7）：占用别处的设备须征得该设备用户同意。
+# True=已征得同意可占用，False=无同意、跳过。签名 (device_id, model_id) -> bool。
+ConsentFn = Callable[[str, str], bool]
+
+
+def _default_usage_budget(device_id: str, model_id: str, now: float, duration: float) -> bool:
+    """M1 默认无配额：任何设备任何时刻都允许占用（等同现状）。"""
+    return True
+
+
+def _default_consent(device_id: str, model_id: str) -> bool:
+    """M1 默认允许：设备退化为同一批云模型，无「他机」需另行同意（等同现状）。"""
+    return True
+
+
+@dataclass
+class WindowedUsageBudget:
+    """红线 7 参考实现：按设备/时间窗的占用用量预算（可注入 :class:`InstanceSelector`）。
+
+    语义：每台设备在长度为 ``window_seconds`` 的滑动时间窗内，累计占用时长不超过
+    ``budget_seconds`` 秒。选择层授予租约前用 :meth:`__call__` 做**只读**判断（拟占用
+    ``duration`` 秒后是否仍 ≤ 预算），授予租约后用 :meth:`consume` 记账；``__call__``
+    本身不消耗预算，避免候选排序时误扣被丢弃候选的预算。
+
+    只依赖单调时间参数（由选择层传入 ``now``），不 import 真机/星闪/锁库，纯逻辑可单测。
+    ``budget_seconds < 0`` 表示无配额上限（等同默认允许）。
+    """
+
+    budget_seconds: float  # 每时间窗内每台设备允许的最大累计占用时长（秒）；<0 = 无上限
+    window_seconds: float  # 时间窗长度（秒）
+    _usage: dict[str, list[tuple[float, float]]] = field(
+        default_factory=dict
+    )  # device_id → [(占用开始时刻, 占用时长)]
+
+    def __call__(self, device_id: str, model_id: str, now: float, duration: float) -> bool:
+        """只读判断：时间窗内累计占用 + 拟占用 ``duration`` 是否 ≤ ``budget_seconds``。"""
+        if self.budget_seconds < 0:
+            return True
+        self._prune(device_id, now)
+        used = sum(dur for _, dur in self._usage.get(device_id, ()))
+        return used + duration <= self.budget_seconds
+
+    def consume(self, device_id: str, now: float, duration: float) -> None:
+        """记一笔占用（选择层授予租约时调用）；只记不判。"""
+        self._prune(device_id, now)
+        self._usage.setdefault(device_id, []).append((now, duration))
+
+    def _prune(self, device_id: str, now: float) -> None:
+        """丢掉已滑出时间窗的占用（开始时刻 < now - window_seconds）。"""
+        floor = now - self.window_seconds
+        entries = self._usage.get(device_id)
+        if entries:
+            self._usage[device_id] = [(s, d) for s, d in entries if s >= floor]
 
 
 # ------------------------------------------------------------------ MoA 聚合提示词
@@ -192,6 +282,9 @@ class InstanceSelector:
     红线 8 安全（设备能力隔离）：注入 ``capabilities``（``device_id → DeviceCapability``）
     后，候选设备在可用性过滤阶段还会按「该设备允许的档位 + 任务类型」过滤——设备只接
     允许范围内的路由请求，超出即隔离。默认 ``capabilities=None`` → 全放行，等同 M1 现状。
+    红线 7 资源公平：注入 ``usage_budget``（按设备/时间窗的占用用量预算，授予租约时
+    经 ``consume`` 记账）与 ``consent``（占用他机需用户同意）两个决策点；默认均为
+    允许/无配额，行为等同未注入（M1 现状）。
     """
 
     def __init__(
@@ -199,6 +292,7 @@ class InstanceSelector:
         registry: DeviceRegistry,
         *,
         discount: DiscountFn | None = None,
+        latency: LatencyFn | None = None,
         profiles: Mapping[str, ModelProfile] | None = None,
         capabilities: Mapping[str, DeviceCapability] | None = None,
         min_memory_gb: float = DEFAULT_MIN_MEMORY_GB,
@@ -206,10 +300,13 @@ class InstanceSelector:
         max_temperature_c: float = DEFAULT_MAX_TEMPERATURE_C,
         max_load: float = DEFAULT_MAX_LOAD,
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        usage_budget: UsageBudgetFn | None = None,
+        consent: ConsentFn | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._registry = registry
         self._discount = discount if discount is not None else _default_discount
+        self._latency = latency if latency is not None else _default_latency
         self._profiles: Mapping[str, ModelProfile] = (
             profiles if profiles is not None else {}
         )
@@ -221,6 +318,10 @@ class InstanceSelector:
         self._max_temperature_c = max_temperature_c
         self._max_load = max_load
         self._lease_seconds = lease_seconds
+        self._usage_budget = (
+            usage_budget if usage_budget is not None else _default_usage_budget
+        )
+        self._consent = consent if consent is not None else _default_consent
         self._clock = clock
         self._locks: dict[str, float] = {}  # device_id → 租约到期时刻（单调钟）
         self._failed: set[str] = set()  # 本回合执行失败的 device_id
@@ -242,6 +343,17 @@ class InstanceSelector:
         for device_id in selection.device_ids:
             self._locks.pop(device_id, None)
             self._failed.add(device_id)
+
+    def _grant_lease(self, device_id: str, now: float) -> None:
+        """授予租约：打锁 + 上报占用用量（预算对象支持 ``consume`` 时）。
+
+        锁/租约见 §6；占用用量上报给注入的 ``usage_budget``（红线 7 配额）。默认预算
+        是纯函数、没有 ``consume``，什么都不记（等同现状不计配额）。
+        """
+        self._locks[device_id] = now + self._lease_seconds
+        consume = getattr(self._usage_budget, "consume", None)
+        if consume is not None:
+            consume(device_id, now, self._lease_seconds)
 
     # ------------------------------------------------------------ 选择
 
@@ -270,21 +382,26 @@ class InstanceSelector:
                     return selection
                 continue  # 本复合画像无成组可用设备 → 试下一个画像
             for device in self._available_candidates(model_id, now, task_mode):
-                self._locks[device.device_id] = now + self._lease_seconds
+                self._grant_lease(device.device_id, now)
                 return Selection(model_id=model_id, device_id=device.device_id)
         return Selection.cloud()
 
     def _available_candidates(
         self, model_id: str, now: float, task_mode: str | None = None
     ) -> list[DeviceState]:
-        """部署了 ``model_id`` 且通过可用性过滤的候选，按折扣 d 降序排。"""
+        """部署了 ``model_id`` 且通过可用性过滤的候选，按「折扣 d 降序 + 网络时延升序」排。"""
         deployed = [
             d for d in self._registry.query() if model_id in d.deployed_models
         ]
         candidates = [d for d in deployed if self._is_available(d, model_id, now, task_mode)]
-        # 折扣 d 降序；并列按 device_id 稳定排序（网络时延 tiebreak 归 M3）。
+        # 折扣 d 降序（越大越优先）；并列按网络时延升序（越小越优先）；再并列按
+        # device_id 稳定排序。M1 默认 latency=0 → 退化为「折扣降序 + device_id 升序」。
         candidates.sort(
-            key=lambda d: (-self._discount(d.device_id, model_id), d.device_id)
+            key=lambda d: (
+                -self._discount(d.device_id, model_id),
+                self._latency(d.device_id, model_id),
+                d.device_id,
+            )
         )
         return candidates
 
@@ -317,7 +434,7 @@ class InstanceSelector:
         if assigned is None:
             return None
         for _, _, device in assigned:
-            self._locks[device.device_id] = now + self._lease_seconds
+            self._grant_lease(device.device_id, now)
         return Selection(
             model_id=model_id,
             device_id=None,
@@ -334,9 +451,9 @@ class InstanceSelector:
     ) -> list[tuple[str, str, DeviceState]] | None:
         """为每个角色选一台互不相同的设备（回溯，返回第一组可行分配）。
 
-        候选已按「折扣降序 + device_id 升序」排好，回溯按角色顺序取字典序第一组；
-        设备被前一个角色占用则跳过，保证「proposer 各占一个 + aggregator 占一个」
-        的 k+1 台互不相同。选不齐 → None。
+        候选已按「折扣降序 + 网络时延升序 + device_id 升序」排好，回溯按角色顺序取
+        字典序第一组；设备被前一个角色占用则跳过，保证「proposer 各占一个 + aggregator
+        占一个」的 k+1 台互不相同。选不齐 → None。
         """
         used: set[str] = set()
         assigned: list[tuple[str, str, DeviceState]] = []
@@ -362,7 +479,8 @@ class InstanceSelector:
         self, device: DeviceState, model_id: str, now: float, task_mode: str | None = None
     ) -> bool:
         """可用性过滤：在线 + 内存足够 + 电量足够 + 温度不超 + 负载不高 +
-        模型不 busy + 未被本层锁占用 + 本回合未被标记失败 + 设备能力隔离（红线 8）。"""
+        模型不 busy + 未被本层锁占用 + 本回合未被标记失败 + 设备能力隔离（红线 8）+
+        占用预算未耗尽 + 已征得用户同意（红线 7）。"""
         return (
             device.online
             and device.memory_available_gb >= self._min_memory_gb
@@ -373,6 +491,8 @@ class InstanceSelector:
             and not self._is_locked(device.device_id, now)
             and device.device_id not in self._failed
             and self._capability_allows(device.device_id, model_id, task_mode)
+            and self._usage_budget(device.device_id, model_id, now, self._lease_seconds)
+            and self._consent(device.device_id, model_id)
         )
 
     def _capability_allows(
@@ -425,11 +545,15 @@ class Agent:
         executor: ModelExecutor,
         *,
         query_guard: RoutingGuard | None = None,
+        cloud_policy: CloudPolicyFn | None = None,
     ) -> None:
         self._selector = selector
         self._channel = channel
         self._executor = executor
         self._query_guard = query_guard
+        self._cloud_policy = (
+            cloud_policy if cloud_policy is not None else _default_cloud_policy
+        )
 
     def run(
         self,
@@ -446,8 +570,9 @@ class Agent:
 
         换机：``channel.call`` 抛已知调用失败（``CallFailure`` 表示 status != ok 或
         网络/鉴权失败，``ConnectionError``/``TimeoutError`` 表示链路/超时）→ 整组/单台
-        标记失败 → 回选择层要下一个候选；本地候选耗尽（含全部失败）→ 上云，直接
-        ``ModelExecutor`` 用 router 首选画像。
+        标记失败 → 回选择层要下一个候选；本地候选耗尽（含全部失败）→ 先过 ``cloud_policy``
+        决策点（§3.1/§8「通知用户是否上云」）：获准才用 ``ModelExecutor`` 上云（router
+        首选画像），未获准抛 ``CloudNotAllowedError``、不静默上云。
 
         返回 ``(selection, (output, latency_ms))``：``selection`` 是**实际执行**的最终
         选择（换机/上云兜底后），``output`` / ``latency_ms`` 是该选择的推理结果。
@@ -485,7 +610,10 @@ class Agent:
             self._selector.release_instance(selection)
             return selection, result
 
-        # 本地候选都不满足 → 上云：用 router 首选画像云侧问询。
+        # 本地候选都不满足 → 上云：先过 cloud_policy 决策点（§3.1/§8「通知用户是否上云」）。
+        # 未获准 → 抛明确错误、不静默上云；获准 → 用 router 首选画像云侧问询。
+        if not self._cloud_policy():
+            raise CloudNotAllowedError(ranked_model_ids[0])
         return selection, self._executor.execute(ranked_model_ids[0], ctx)
 
     def _run_composite(self, selection: Selection, ctx: Context) -> InferenceResult:

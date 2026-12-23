@@ -39,8 +39,14 @@ from typing import Any, Mapping, Sequence
 from openai import APITimeoutError, OpenAI
 
 import config
-from device_env import ModelExecutionError, UnknownDeviceError
-from interfaces import Context, InferenceResult, ModelExecutor, RemoteChannel
+from interfaces import (
+    Context,
+    InferenceResult,
+    ModelExecutionError,
+    ModelExecutor,
+    RemoteChannel,
+    UnknownDeviceError,
+)
 from scoring_pipeline import ApiClient, ApiResult, ctx_to_messages, usage_tokens
 
 # ---------------------------------------------------------------- 端侧端点配置
