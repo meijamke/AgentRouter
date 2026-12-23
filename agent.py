@@ -27,6 +27,9 @@
   不验「设备选择/跨设备」语义（M3 真机才验）；
 - **锁 = 占用标记 + 租约超时**（纯逻辑，用 registry 的 busy 标记抽象）：``DeviceRegistry``
   只读，选择层在本地维护 ``device_id → 租约到期时刻``；超时自动释放；
+- **资源公平（红线 7）**：注入 ``usage_budget``（按设备/时间窗的占用用量预算）与
+  ``consent``（占用他机需用户同意）两个可注入决策点，默认允许/无配额（等同现状）；
+  预算耗尽或未征得同意的设备在可用性过滤阶段即被排除；
 - **复合实例（工单 M3.5-②）**：注入 ``profiles``（``model_id → ModelProfile``）后，
   ``select()`` 对复合画像（``kind == "composite"``）返回一组设备——proposer 各占一台 +
   aggregator 占一台，整组全部可用且空闲才命中；选中时对整组加锁，调用失败整组标记
@@ -51,7 +54,7 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
 from interfaces import (
@@ -105,6 +108,68 @@ CloudPolicyFn = Callable[[], bool]
 def _default_cloud_policy() -> bool:
     """M1 默认上云决策：库内无交互式用户，自动允许上云（保持现状）。"""
     return True
+
+
+# ------------------------------------------------------------------ 资源公平（红线 7）
+
+# 设备占用配额（红线 7）：按设备/时间窗的用量预算。选择层在授予租约**前**经此决策点
+# 问「该设备在本时间窗内是否还有剩余预算」；True=可占用，False=预算耗尽、跳过。
+# 签名 (device_id, model_id, now, duration) -> bool，duration = 拟占用时长（= 租约时长）。
+UsageBudgetFn = Callable[[str, str, float, float], bool]
+
+# 占用他机需用户同意（红线 7）：占用别处的设备须征得该设备用户同意。
+# True=已征得同意可占用，False=无同意、跳过。签名 (device_id, model_id) -> bool。
+ConsentFn = Callable[[str, str], bool]
+
+
+def _default_usage_budget(device_id: str, model_id: str, now: float, duration: float) -> bool:
+    """M1 默认无配额：任何设备任何时刻都允许占用（等同现状）。"""
+    return True
+
+
+def _default_consent(device_id: str, model_id: str) -> bool:
+    """M1 默认允许：设备退化为同一批云模型，无「他机」需另行同意（等同现状）。"""
+    return True
+
+
+@dataclass
+class WindowedUsageBudget:
+    """红线 7 参考实现：按设备/时间窗的占用用量预算（可注入 :class:`InstanceSelector`）。
+
+    语义：每台设备在长度为 ``window_seconds`` 的滑动时间窗内，累计占用时长不超过
+    ``budget_seconds`` 秒。选择层授予租约前用 :meth:`__call__` 做**只读**判断（拟占用
+    ``duration`` 秒后是否仍 ≤ 预算），授予租约后用 :meth:`consume` 记账；``__call__``
+    本身不消耗预算，避免候选排序时误扣被丢弃候选的预算。
+
+    只依赖单调时间参数（由选择层传入 ``now``），不 import 真机/星闪/锁库，纯逻辑可单测。
+    ``budget_seconds < 0`` 表示无配额上限（等同默认允许）。
+    """
+
+    budget_seconds: float  # 每时间窗内每台设备允许的最大累计占用时长（秒）；<0 = 无上限
+    window_seconds: float  # 时间窗长度（秒）
+    _usage: dict[str, list[tuple[float, float]]] = field(
+        default_factory=dict
+    )  # device_id → [(占用开始时刻, 占用时长)]
+
+    def __call__(self, device_id: str, model_id: str, now: float, duration: float) -> bool:
+        """只读判断：时间窗内累计占用 + 拟占用 ``duration`` 是否 ≤ ``budget_seconds``。"""
+        if self.budget_seconds < 0:
+            return True
+        self._prune(device_id, now)
+        used = sum(dur for _, dur in self._usage.get(device_id, ()))
+        return used + duration <= self.budget_seconds
+
+    def consume(self, device_id: str, now: float, duration: float) -> None:
+        """记一笔占用（选择层授予租约时调用）；只记不判。"""
+        self._prune(device_id, now)
+        self._usage.setdefault(device_id, []).append((now, duration))
+
+    def _prune(self, device_id: str, now: float) -> None:
+        """丢掉已滑出时间窗的占用（开始时刻 < now - window_seconds）。"""
+        floor = now - self.window_seconds
+        entries = self._usage.get(device_id)
+        if entries:
+            self._usage[device_id] = [(s, d) for s, d in entries if s >= floor]
 
 
 # ------------------------------------------------------------------ MoA 聚合提示词
@@ -208,6 +273,10 @@ class InstanceSelector:
 
     ``DeviceRegistry`` 只读；锁/失败状态都记在本地，不写回 registry（M3 真机才有
     共享锁/KV，此处用 busy 标记抽象）。
+
+    红线 7 资源公平：注入 ``usage_budget``（按设备/时间窗的占用用量预算，授予租约时
+    经 ``consume`` 记账）与 ``consent``（占用他机需用户同意）两个决策点；默认均为
+    允许/无配额，行为等同未注入（M1 现状）。
     """
 
     def __init__(
@@ -222,6 +291,8 @@ class InstanceSelector:
         max_temperature_c: float = DEFAULT_MAX_TEMPERATURE_C,
         max_load: float = DEFAULT_MAX_LOAD,
         lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        usage_budget: UsageBudgetFn | None = None,
+        consent: ConsentFn | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._registry = registry
@@ -235,6 +306,10 @@ class InstanceSelector:
         self._max_temperature_c = max_temperature_c
         self._max_load = max_load
         self._lease_seconds = lease_seconds
+        self._usage_budget = (
+            usage_budget if usage_budget is not None else _default_usage_budget
+        )
+        self._consent = consent if consent is not None else _default_consent
         self._clock = clock
         self._locks: dict[str, float] = {}  # device_id → 租约到期时刻（单调钟）
         self._failed: set[str] = set()  # 本回合执行失败的 device_id
@@ -257,6 +332,17 @@ class InstanceSelector:
             self._locks.pop(device_id, None)
             self._failed.add(device_id)
 
+    def _grant_lease(self, device_id: str, now: float) -> None:
+        """授予租约：打锁 + 上报占用用量（预算对象支持 ``consume`` 时）。
+
+        锁/租约见 §6；占用用量上报给注入的 ``usage_budget``（红线 7 配额）。默认预算
+        是纯函数、没有 ``consume``，什么都不记（等同现状不计配额）。
+        """
+        self._locks[device_id] = now + self._lease_seconds
+        consume = getattr(self._usage_budget, "consume", None)
+        if consume is not None:
+            consume(device_id, now, self._lease_seconds)
+
     # ------------------------------------------------------------ 选择
 
     def select(
@@ -278,7 +364,7 @@ class InstanceSelector:
                     return selection
                 continue  # 本复合画像无成组可用设备 → 试下一个画像
             for device in self._available_candidates(model_id, now):
-                self._locks[device.device_id] = now + self._lease_seconds
+                self._grant_lease(device.device_id, now)
                 return Selection(model_id=model_id, device_id=device.device_id)
         return Selection.cloud()
 
@@ -324,7 +410,7 @@ class InstanceSelector:
         if assigned is None:
             return None
         for _, _, device in assigned:
-            self._locks[device.device_id] = now + self._lease_seconds
+            self._grant_lease(device.device_id, now)
         return Selection(
             model_id=model_id,
             device_id=None,
@@ -367,7 +453,8 @@ class InstanceSelector:
 
     def _is_available(self, device: DeviceState, model_id: str, now: float) -> bool:
         """可用性过滤：在线 + 内存足够 + 电量足够 + 温度不超 + 负载不高 +
-        模型不 busy + 未被本层锁占用 + 本回合未被标记失败。"""
+        模型不 busy + 未被本层锁占用 + 本回合未被标记失败 + 占用预算未耗尽 +
+        已征得用户同意（红线 7）。"""
         return (
             device.online
             and device.memory_available_gb >= self._min_memory_gb
@@ -377,6 +464,8 @@ class InstanceSelector:
             and not device.model_busy.get(model_id, False)
             and not self._is_locked(device.device_id, now)
             and device.device_id not in self._failed
+            and self._usage_budget(device.device_id, model_id, now, self._lease_seconds)
+            and self._consent(device.device_id, model_id)
         )
 
     def _is_locked(self, device_id: str, now: float) -> bool:
