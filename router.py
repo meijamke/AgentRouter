@@ -6,8 +6,8 @@
 - 前向在 CPU 上 ≈ 亚毫秒（见 :mod:`train` 的推理延迟验收）。
 
 模型画像特征（8 维）：
-  1. ``input_tps`` 归一化（÷1000）
-  2. ``output_tps`` 归一化（÷1000）
+  1. ``input_tps`` 对数归一化（``log1p ÷ log1p(参照值)``）
+  2. ``output_tps`` 对数归一化（``log1p ÷ log1p(参照值)``）
   3. ``param_b`` 对数归一化（作规模/能力先验特征进排序，不作速度代理；速度由 tps 独立表达）
   4-8. 5 个 per-skill 能力分（:mod:`skill_eval`，缺观测 0.0）
 
@@ -50,7 +50,10 @@ LAMBDA_LATENCY = LAMBDA_MAX  # 4.0
 COMPOSITE_LAMBDA_DEFAULT = LAMBDA_LATENCY  # 默认延迟优先（默认不走 MoA）
 
 # 画像特征归一化参考。
-_TPS_REF = 1000.0  # token/s ÷1000 → [0,1]（当前实测 input_tps 约 467~550）
+# tps 用 log1p 归一化：input_tps 与 output_tps 相差约两个数量级（实测 input 至 13715、output 15~176），
+# 线性 ÷ 参照值会把 output_tps 压到近 0、并让 input_tps 随实测回填大幅越界（原 ÷1000 在 input_tps 约
+# 467~550 时落在 [0,1]，实测已到 13715 量级 → 13.7 > 1）。log1p 压缩数量级、对占位值与实测回填都稳健。
+_TPS_REF = 15000.0  # log1p(tps)/log1p(15000) → [0,1]（覆盖实测 input_tps 13715 量级）
 _PARAM_REF = 1000.0  # log10(param_b+1)/log10(1000) → [0,1]
 
 
@@ -64,8 +67,8 @@ def profile_features(profile: ModelProfile, skills: Mapping[str, float]) -> list
     param_b = max(profile.param_b, 0.0)
     merged_skills = {**profile.skills, **skills}
     return [
-        profile.input_tps / _TPS_REF,
-        profile.output_tps / _TPS_REF,
+        math.log1p(profile.input_tps) / math.log1p(_TPS_REF),
+        math.log1p(profile.output_tps) / math.log1p(_TPS_REF),
         math.log10(param_b + 1.0) / math.log10(_PARAM_REF + 1.0),
         *(float(merged_skills.get(s, 0.0)) for s in SKILLS),
     ]

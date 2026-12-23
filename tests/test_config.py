@@ -27,30 +27,32 @@ def test_endpoints_match_design():
 
 
 def test_three_tiers_with_measured_tps_and_params():
+    # tps 数值由 operator 真机实测回填（占位值 / 实测值会变），此处只验正数、不写死具体值；
+    # 档位身份（id/api_model/endpoint）与参数量 param_b 是稳定结构字段，照常精确断言。
     assert set(MODEL_TIERS) == {"weak", "medium", "strong"}
 
     weak = MODEL_TIERS["weak"]
     assert weak.id == "model:qwen2.5-7b:v1"
     assert weak.api_model == "Qwen/Qwen2.5-7B-Instruct"
     assert weak.endpoint == "siliconflow"
-    assert weak.input_tps == 550
-    assert weak.output_tps == 100.0
+    assert weak.input_tps > 0
+    assert weak.output_tps > 0
     assert weak.param_b == 7
 
     medium = MODEL_TIERS["medium"]
     assert medium.id == "model:qwen2.5-32b:v1"
     assert medium.api_model == "Qwen/Qwen2.5-32B-Instruct"
     assert medium.endpoint == "siliconflow"
-    assert medium.input_tps == 539
-    assert medium.output_tps == 80.0
+    assert medium.input_tps > 0
+    assert medium.output_tps > 0
     assert medium.param_b == 32
 
     strong = MODEL_TIERS["strong"]
     assert strong.id == "model:deepseek-v4.1-flash:v1"
     assert strong.api_model == "deepseek-ai/DeepSeek-V4.1-Flash"
     assert strong.endpoint == "siliconflow"
-    assert strong.input_tps == 467
-    assert strong.output_tps == 150.0
+    assert strong.input_tps > 0
+    assert strong.output_tps > 0
     assert strong.param_b == 671
 
 

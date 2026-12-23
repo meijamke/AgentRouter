@@ -214,9 +214,10 @@ def test_build_queries_feature_dim_is_input_dim():
 def test_quality_and_speed_only_orders():
     table = _answer_table()
     q = build_queries(table, _records(), {"x": {}})[0]
-    # speed-only：时延升序。当前配置下 medium 时延最大（input_tps 539 + output_tps 80 最低）→ 排最后。
+    # speed-only：处理时延估算升序（tokens/tps，随 config 实测 tps 而定，不写死某档最慢）。
     speed = speed_only_order(q)
-    assert speed[-1] == MED
+    assert [q.delays[m] for m in speed] == sorted(q.delays.values())
+    assert speed[-1] == max(q.model_ids, key=lambda m: q.delays[m])
     # quality-only：无画像时全 0，顺序稳定。
     assert len(quality_only_order(q, {})) == 3
 
