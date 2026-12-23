@@ -13,7 +13,7 @@ import pytest
 
 from agent import DEFAULT_DISCOUNT, Agent, InstanceSelector, Selection
 from device_env import ModelExecutionError
-from interfaces import DeviceState, NetworkInfo
+from interfaces import CloudNotAllowedError, DeviceState, NetworkInfo
 
 MODEL_WEAK = "model:qwen2.5-7b:v1"
 MODEL_MEDIUM = "model:qwen2.5-32b:v1"
@@ -186,6 +186,53 @@ def test_discount_default_and_tiebreak_by_device_id():
     assert selection.device_id == "device-a"
 
 
+# ------------------------------------------------------------------ 折扣 + 网络时延排序（D1）
+
+
+def test_latency_injection_changes_order_vs_default():
+    # 无时延 → 默认 0.0，折扣并列按 device_id 升序 → device-a；
+    # 有时延 → device-b RTT 更小，越过后置顺序 → device-b。
+    registry = FakeRegistry(
+        make_device("device-a", MODEL_WEAK),
+        make_device("device-b", MODEL_WEAK),
+    )
+
+    assert InstanceSelector(registry).select([MODEL_WEAK]).device_id == "device-a"
+
+    selector = InstanceSelector(
+        registry, latency=lambda d, m: {"device-a": 50.0, "device-b": 10.0}[d]
+    )
+    assert selector.select([MODEL_WEAK]).device_id == "device-b"
+
+
+def test_latency_tiebreak_within_equal_discount():
+    # 折扣并列（默认 1.0）→ 网络时延小者优先（第二排序维）。
+    registry = FakeRegistry(
+        make_device("device-a", MODEL_WEAK),
+        make_device("device-b", MODEL_WEAK),
+    )
+    selector = InstanceSelector(
+        registry, latency=lambda d, m: {"device-a": 120.0, "device-b": 8.0}[d]
+    )
+
+    assert selector.select([MODEL_WEAK]).device_id == "device-b"
+
+
+def test_discount_primary_over_latency():
+    # 折扣是第一排序维：折扣高者优先，即使其网络时延更大。
+    registry = FakeRegistry(
+        make_device("device-a", MODEL_WEAK),
+        make_device("device-b", MODEL_WEAK),
+    )
+    selector = InstanceSelector(
+        registry,
+        discount=lambda d, m: {"device-a": 2.0, "device-b": 1.0}[d],
+        latency=lambda d, m: {"device-a": 500.0, "device-b": 1.0}[d],
+    )
+
+    assert selector.select([MODEL_WEAK]).device_id == "device-a"
+
+
 # ------------------------------------------------------------------ 锁
 
 
@@ -350,6 +397,58 @@ def test_agent_cloud_uses_router_first_choice():
 
     # 上云用 router 首选画像（ranked 第一位）。
     assert executor.calls == [(MODEL_STRONG, CTX)]
+
+
+# ------------------------------------------------------------------ 上云决策点（D2）
+
+
+def test_agent_cloud_policy_allowed_explicitly_executes_cloud():
+    executor = FakeExecutor(result=("cloud-out", 3.0))
+    agent = Agent(
+        InstanceSelector(FakeRegistry()),
+        FakeChannel(),
+        executor,
+        cloud_policy=lambda: True,
+    )
+
+    selection, (output, _) = agent.run([MODEL_WEAK], CTX)
+
+    assert selection.is_cloud is True
+    assert output == "cloud-out"
+    assert executor.calls == [(MODEL_WEAK, CTX)]
+
+
+def test_agent_cloud_policy_denied_raises_without_executing():
+    executor = FakeExecutor(result=("cloud-out", 3.0))
+    agent = Agent(
+        InstanceSelector(FakeRegistry()),
+        FakeChannel(),
+        executor,
+        cloud_policy=lambda: False,
+    )
+
+    with pytest.raises(CloudNotAllowedError):
+        agent.run([MODEL_WEAK], CTX)
+
+    assert executor.calls == []  # 未获准 → 不静默上云
+
+
+def test_agent_cloud_policy_not_consulted_when_local_succeeds():
+    registry = FakeRegistry(make_device("device-weak", MODEL_WEAK))
+    channel = FakeChannel(results={"device-weak": ("out", 1.0)})
+    consulted: list[bool] = []
+    agent = Agent(
+        InstanceSelector(registry),
+        channel,
+        FakeExecutor(),
+        cloud_policy=lambda: consulted.append(True) or False,
+    )
+
+    selection, (output, _) = agent.run([MODEL_WEAK], CTX)
+
+    assert selection == Selection(MODEL_WEAK, "device-weak")
+    assert output == "out"
+    assert consulted == []  # 本地命中，未询问上云
 
 
 def test_agent_releases_lock_on_success():

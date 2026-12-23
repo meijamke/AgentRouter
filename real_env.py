@@ -40,9 +40,15 @@ from __future__ import annotations
 from typing import Iterable
 
 from agent import Agent, DiscountFn, InstanceSelector
-from device_env import UnknownDeviceError
 from edge_env import EDGE_DEVICES, EdgeModelExecutor, edge_devices
-from interfaces import Context, DeviceState, InferenceResult, ModelExecutor, NetworkInfo
+from interfaces import (
+    Context,
+    DeviceState,
+    InferenceResult,
+    ModelExecutor,
+    NetworkInfo,
+    UnknownDeviceError,
+)
 from mesh_env import DEFAULT_MESH_PSK, InMemorySparkLinkRadio, MeshNode, SparkLinkMedium
 
 # ---------------------------------------------------------------- router 画像 ↔ 端侧设备

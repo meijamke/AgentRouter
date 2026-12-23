@@ -11,10 +11,11 @@
         for id in 排序:
             devices = DeviceRegistry.query() 中部署了该 id 的设备
             ① 可用性过滤（在线/内存/电量/温度/负载/部署/模型不 busy）
-            ② 按设备折扣 d 降序排候选
+            ② 按「设备折扣 d 降序 + 网络时延升序」排候选
             ③ 选 (模型id, 设备id) 返回；执行失败 → 回这层要下一个（换机）
         # 本地候选都不满足
-        上云：直接 ModelExecutor 云侧问询（router 首选画像）
+        上云：先过 cloud_policy 决策点（询问用户），获准才 ModelExecutor 云侧问询
+              （router 首选画像）；未获准 → 抛 CloudNotAllowedError
 
 关键点：
 
@@ -39,6 +40,11 @@
   任一调用失败整组标记失败回退。聚合只针对纯文本回答，工具调用仍回主 agent 执行。
 - **折扣 d = 本端实测速度 ÷ 标准速度**：M1 设备是同一批云模型，d 由注入的默认值提供
   （默认 1.0），真机才实采；
+- **网络时延 = 注入点 ``latency``（设备↔设备 RTT）**：排序第二维（折扣并列时 RTT 小者优先，
+  见 D1）；M1 默认 0.0 保持现状不变，M3 接 ``real_latency`` 的滑动平均 RTT；
+- **上云决策点 = 注入点 ``cloud_policy``**：本地候选耗尽时先询问是否上云（见 D2）；M1 默认
+  True 自动上云（现状不变），上层实现「通知用户是否上云」（§3.1/§8），拒绝时抛
+  ``CloudNotAllowedError``、不静默上云；
 - **超时即失败**：channel/executor 抛**已知调用失败**（``CallFailure`` /
   ``ConnectionError`` / ``TimeoutError``）视为「调用失败」→ 换机；本地耗尽 → 上云。
   编程缺陷（ValueError/TypeError 等）原样上抛，不吞成死循环换机。
@@ -53,6 +59,7 @@ from typing import Callable, Mapping, Sequence
 
 from interfaces import (
     CallFailure,
+    CloudNotAllowedError,
     Context,
     DeviceRegistry,
     DeviceState,
@@ -83,6 +90,24 @@ DiscountFn = Callable[[str, str], float]
 def _default_discount(device_id: str, model_id: str) -> float:
     """M1 默认折扣：设备退化为同一批云模型，本端速度 = 标准速度 → d=1.0。"""
     return DEFAULT_DISCOUNT
+
+
+# 网络时延函数签名：(device_id, model_id) -> RTT 毫秒（越小越优先）。
+LatencyFn = Callable[[str, str], float]
+
+
+def _default_latency(device_id: str, model_id: str) -> float:
+    """M1 默认网络时延：设备退化为同一批云模型、无真实 RTT → 0.0（排序现状不变）。"""
+    return 0.0
+
+
+# 上云决策点签名：本地候选耗尽时是否允许上云（§3.1/§8「通知用户是否上云」）。
+CloudPolicyFn = Callable[[], bool]
+
+
+def _default_cloud_policy() -> bool:
+    """M1 默认上云决策：库内无交互式用户，自动允许上云（保持现状）。"""
+    return True
 
 
 # ------------------------------------------------------------------ 资源公平（红线 7）
@@ -259,6 +284,7 @@ class InstanceSelector:
         registry: DeviceRegistry,
         *,
         discount: DiscountFn | None = None,
+        latency: LatencyFn | None = None,
         profiles: Mapping[str, ModelProfile] | None = None,
         min_memory_gb: float = DEFAULT_MIN_MEMORY_GB,
         min_battery_pct: float = DEFAULT_MIN_BATTERY_PCT,
@@ -271,6 +297,7 @@ class InstanceSelector:
     ) -> None:
         self._registry = registry
         self._discount = discount if discount is not None else _default_discount
+        self._latency = latency if latency is not None else _default_latency
         self._profiles: Mapping[str, ModelProfile] = (
             profiles if profiles is not None else {}
         )
@@ -342,14 +369,19 @@ class InstanceSelector:
         return Selection.cloud()
 
     def _available_candidates(self, model_id: str, now: float) -> list[DeviceState]:
-        """部署了 ``model_id`` 且通过可用性过滤的候选，按折扣 d 降序排。"""
+        """部署了 ``model_id`` 且通过可用性过滤的候选，按「折扣 d 降序 + 网络时延升序」排。"""
         deployed = [
             d for d in self._registry.query() if model_id in d.deployed_models
         ]
         candidates = [d for d in deployed if self._is_available(d, model_id, now)]
-        # 折扣 d 降序；并列按 device_id 稳定排序（网络时延 tiebreak 归 M3）。
+        # 折扣 d 降序（越大越优先）；并列按网络时延升序（越小越优先）；再并列按
+        # device_id 稳定排序。M1 默认 latency=0 → 退化为「折扣降序 + device_id 升序」。
         candidates.sort(
-            key=lambda d: (-self._discount(d.device_id, model_id), d.device_id)
+            key=lambda d: (
+                -self._discount(d.device_id, model_id),
+                self._latency(d.device_id, model_id),
+                d.device_id,
+            )
         )
         return candidates
 
@@ -395,9 +427,9 @@ class InstanceSelector:
     ) -> list[tuple[str, str, DeviceState]] | None:
         """为每个角色选一台互不相同的设备（回溯，返回第一组可行分配）。
 
-        候选已按「折扣降序 + device_id 升序」排好，回溯按角色顺序取字典序第一组；
-        设备被前一个角色占用则跳过，保证「proposer 各占一个 + aggregator 占一个」
-        的 k+1 台互不相同。选不齐 → None。
+        候选已按「折扣降序 + 网络时延升序 + device_id 升序」排好，回溯按角色顺序取
+        字典序第一组；设备被前一个角色占用则跳过，保证「proposer 各占一个 + aggregator
+        占一个」的 k+1 台互不相同。选不齐 → None。
         """
         used: set[str] = set()
         assigned: list[tuple[str, str, DeviceState]] = []
@@ -464,10 +496,15 @@ class Agent:
         selector: InstanceSelector,
         channel: RemoteChannel,
         executor: ModelExecutor,
+        *,
+        cloud_policy: CloudPolicyFn | None = None,
     ) -> None:
         self._selector = selector
         self._channel = channel
         self._executor = executor
+        self._cloud_policy = (
+            cloud_policy if cloud_policy is not None else _default_cloud_policy
+        )
 
     def run(
         self, ranked_model_ids: Sequence[str], ctx: Context
@@ -480,8 +517,9 @@ class Agent:
 
         换机：``channel.call`` 抛已知调用失败（``CallFailure`` 表示 status != ok 或
         网络/鉴权失败，``ConnectionError``/``TimeoutError`` 表示链路/超时）→ 整组/单台
-        标记失败 → 回选择层要下一个候选；本地候选耗尽（含全部失败）→ 上云，直接
-        ``ModelExecutor`` 用 router 首选画像。
+        标记失败 → 回选择层要下一个候选；本地候选耗尽（含全部失败）→ 先过 ``cloud_policy``
+        决策点（§3.1/§8「通知用户是否上云」）：获准才用 ``ModelExecutor`` 上云（router
+        首选画像），未获准抛 ``CloudNotAllowedError``、不静默上云。
 
         返回 ``(selection, (output, latency_ms))``：``selection`` 是**实际执行**的最终
         选择（换机/上云兜底后），``output`` / ``latency_ms`` 是该选择的推理结果。
@@ -511,7 +549,10 @@ class Agent:
             self._selector.release_instance(selection)
             return selection, result
 
-        # 本地候选都不满足 → 上云：用 router 首选画像云侧问询。
+        # 本地候选都不满足 → 上云：先过 cloud_policy 决策点（§3.1/§8「通知用户是否上云」）。
+        # 未获准 → 抛明确错误、不静默上云；获准 → 用 router 首选画像云侧问询。
+        if not self._cloud_policy():
+            raise CloudNotAllowedError(ranked_model_ids[0])
         return selection, self._executor.execute(ranked_model_ids[0], ctx)
 
     def _run_composite(self, selection: Selection, ctx: Context) -> InferenceResult:

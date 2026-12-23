@@ -10,6 +10,11 @@ M3-⑥a 的 KV 迁移四段（``KVSerializer`` / ``KVTransport`` / ``KVDeseriali
 from __future__ import annotations
 
 from interfaces.device_state import DeviceState, NetworkInfo
+from interfaces.errors import (
+    CloudNotAllowedError,
+    ModelExecutionError,
+    UnknownDeviceError,
+)
 from interfaces.kv_migration import (
     KVAlignment,
     KVDeserializer,
@@ -49,6 +54,9 @@ __all__ = [
     "DeviceRegistry",
     "ModelExecutor",
     "RemoteChannel",
+    "ModelExecutionError",
+    "UnknownDeviceError",
+    "CloudNotAllowedError",
     "LinkId",
     "LinkState",
     "PeerAdvertisement",

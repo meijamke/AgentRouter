@@ -45,7 +45,6 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import config
 from common import default_cache_path
-from device_env import UnknownDeviceError
 from edge_env import LocalApiClient
 from interfaces import (
     LINK_RECV_TIMEOUT_MS,
@@ -53,6 +52,7 @@ from interfaces import (
     LinkState,
     NetworkInfo,
     SparkLinkRadio,
+    UnknownDeviceError,
 )
 from mesh_env import (
     AuthenticationError,
